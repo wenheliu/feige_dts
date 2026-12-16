@@ -5,8 +5,6 @@
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE) [![version](https://img.shields.io/badge/version-v1.0.0-brightgreen.svg)](https://github.com/) [![Java](https://img.shields.io/badge/Java-8-orange.svg)](https://www.oracle.com/java/) [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-2.1-brightgreen.svg)](https://spring.io/projects/spring-boot) [![Vue](https://img.shields.io/badge/Vue-2.6-41b883.svg)](https://v2.vuejs.org/) [![Element UI](https://img.shields.io/badge/Element%20UI-2.13-409EFF.svg)](https://element.eleme.io/)
 
 支持 Oracle / MySQL 之间的表结构转换、全量数据搬迁与一致性校验，提供 Web 管理界面、任务进度跟踪与差异明细。
-![Uploading image.png…]()
-
 
 > 本项目把「DDL 转换 → 数据迁移 → 一致性校验」串成一条完整链路，规则引擎保证可用底线，大模型仅作为 DDL 转换的补充能力，关闭后功能不受影响。
 
