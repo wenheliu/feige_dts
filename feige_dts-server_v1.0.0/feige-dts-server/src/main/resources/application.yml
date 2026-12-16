@@ -1,0 +1,138 @@
+server:
+  #port: 8080
+  port: ${server.port}
+spring:
+  #数据源
+  datasource:
+    #    username: root
+    #password: root
+    #url: jdbc:mysql://localhost:3306/feige_dts?serverTimezone=Asia/Shanghai&useLegacyDatetimeCode=false&useSSL=false&nullNamePatternMatchesAll=true&useUnicode=true&characterEncoding=UTF-8
+    password: ${DB_PASSWORD:password}
+    username: ${DB_USERNAME:username}
+    url: jdbc:mysql://${DB_HOST:127.0.0.1}:${DB_PORT:3306}/${DB_DATABASE:feige_dts}?serverTimezone=Asia/Shanghai&useLegacyDatetimeCode=false&useSSL=false&nullNamePatternMatchesAll=true&useUnicode=true&characterEncoding=UTF-8
+    driver-class-name: com.mysql.jdbc.Driver
+
+
+    hikari:
+      ## 最小空闲连接数量
+      minimum-idle: 5
+      ## 空闲连接存活最大时间，默认600000（10分钟）
+      idle-timeout: 180000
+      ## 连接池最大连接数，默认是10
+      maximum-pool-size: 10
+      ## 数据库连接超时时间,默认30秒，即30000
+      connection-timeout: 30000
+      connection-test-query: SELECT 1
+      ##此属性控制池中连接的最长生命周期，值0表示无限生命周期，默认1800000即30分钟
+      max-lifetime: 1800000
+
+  # 邮件服务
+  mail:
+    host: smtp.qq.com
+    port: 25
+    #username: xxx@qq.com
+    #password: xxx
+    username: ${mail.username}
+    password: ${mail.password}
+    properties:
+      mail:
+        smtp:
+          auth: true
+          starttls:
+            enable: true
+            required: true
+        socketFactory:
+          class: javax.net.ssl.SSLSocketFactory
+
+
+management:
+  health:
+    mail:
+      enabled: false
+  server:
+    servlet:
+      context-path: /actuator
+
+mybatis-plus:
+  # mapper.xml文件扫描
+  mapper-locations: classpath*:/mybatis-mapper/*Mapper.xml
+  # 实体扫描，多个package用逗号或者分号分隔
+  #typeAliasesPackage: com.yibo.essyncclient.*.entity
+  global-config:
+    # 数据库相关配置
+    db-config:
+      # 主键类型  AUTO:"数据库ID自增", INPUT:"用户输入ID", ID_WORKER:"全局唯一ID (数字类型唯一ID)", UUID:"全局唯一ID UUID";
+      id-type: AUTO
+      # 字段策略 IGNORED:"忽略判断",NOT_NULL:"非 NULL 判断"),NOT_EMPTY:"非空判断"
+      field-strategy: NOT_NULL
+      # 驼峰下划线转换
+      column-underline: true
+      # 逻辑删除
+      logic-delete-value: 0
+      logic-not-delete-value: 1
+      # 数据库类型
+      db-type: mysql
+    banner: false
+  # mybatis原生配置
+  configuration:
+    map-underscore-to-camel-case: true
+    cache-enabled: false
+    call-setters-on-nulls: true
+    jdbc-type-for-null: 'null'
+    type-handlers-package: com.feige.dts.admin.core.handler
+
+# 配置mybatis-plus打印sql日志
+logging:
+  #level:
+  #  com.feige.dts.admin.mapper: info
+#path: ./data/applogs/admin
+  level:
+    com.feige.dts.admin.mapper: error
+    path: ${data.path}/applogs/admin
+
+
+
+# 任务配置
+feige:
+  job:
+    accessToken:
+    #i18n (default empty as chinese, "en" as english)
+    i18n:
+    ## triggerpool max size
+    triggerpool:
+      fast:
+        max: 200
+      slow:
+        max: 100
+      ### log retention days
+    logretentiondays: 30
+
+datasource:
+  aes:
+    key: ${FEIGE_AES_KEY:changeme12345678}
+
+# 大模型配置（DDL 转换用）
+llm:
+  # 关闭时全部走规则引擎，功能仍然可用，AI 只做补充
+  enabled: true
+  # zhipu(智谱) / wenxin(文心) / xunfei(讯飞) / openai(OpenAI兼容网关，如 new-api)
+  provider: openai
+  # 智谱 glm-4-flash | 文心 ernie-4.0 | 讯飞 generalv3 | openai 按网关实际模型填，如 gpt-4o-mini
+  model: glm-5.2
+  # openai 兼容模式必填：网关地址，如 https://your-gateway.com/v1（自动拼接 /chat/completions）
+  base-url: ${LLM_BASE_URL:https://your-gateway.com/v1}
+  # 智谱 APIKey | 文心 API Key | openai 网关令牌
+  api-key: ${LLM_API_KEY:your-api-key}
+  # openai 兼容模式：请求附加 thinking disabled 关闭思考（智谱 GLM 系列），非智谱后端不识别时置 false
+  disable-thinking: false
+  # 文心 Secret Key | 讯飞 APISecret
+  secret-key:
+  # 讯飞 APPID
+  app-id:
+  timeout-ms: 60000
+  # 必须为 0，保证同类输入输出结果稳定
+  temperature: 0
+  # 单次 AI 请求输出 token 上限；实际按批大小自动放大（每表 4096），此处只作安全帽
+  max-tokens: 32768
+  # 调用失败时自动回落到规则结果
+  fallback-to-rule: true

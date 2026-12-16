@@ -1,0 +1,15 @@
+node_modules/
+dist/
+
+# ide
+.idea/
+*.iml
+.vscode/
+
+# logs
+*.log
+npm-debug.log*
+
+# os
+.DS_Store
+Thumbs.db

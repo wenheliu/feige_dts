@@ -1,0 +1,33 @@
+# ---------- 构建产物 ----------
+target/
+dist/
+node_modules/
+package-lock.json
+**/src/main/resources/static/static/
+**/src/main/resources/static/index.html
+
+# ---------- 冗余第三方驱动（部署 lib 中已有，pom 未引用） ----------
+**/src/main/lib/HiveJDBC41.jar
+
+# ---------- 运行时部署目录（含真实凭据、依赖 jar、日志、静态副本） ----------
+deploy/feige-dts-server/
+deploy/*.zip
+deploy/*.7z
+logs/
+*.log
+hs_err_pid*.log
+replay_pid*.log
+
+# ---------- 本地凭据与私有配置 ----------
+.env
+*.local
+deploy/templates/.env
+deploy/templates/**/application.yml
+deploy/templates/**/start-server.local.*
+
+# ---------- IDE / 系统 ----------
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db

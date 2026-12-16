@@ -1,0 +1,23 @@
+# build
+target/
+dist/
+node_modules/
+packages/
+
+# ide
+.idea/
+*.iml
+.vscode/
+
+# logs
+logs/
+*.log
+hs_err_pid*.log
+replay_pid*.log
+
+# os
+.DS_Store
+Thumbs.db
+
+# 根目录误生成的 npm lock
+/package-lock.json
