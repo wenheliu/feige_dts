@@ -701,16 +701,30 @@ export default {
         }).catch(() => {})
     },
     // ============ 执行 ============
+    checkedTargets(counts, tables) {
+      if (!Array.isArray(counts) || !counts.length || counts.some(c => !c ||
+        typeof c.srcTable !== 'string' || !c.srcTable.trim() || typeof c.table !== 'string' || !c.table.trim() ||
+        !Number.isSafeInteger(c.rows) || c.rows < 0)) {
+        throw new Error('目标表预检结果无效，已阻止启动')
+      }
+      if (tables) {
+        const returned = new Set(counts.map(c => c.srcTable.trim().toUpperCase()))
+        if (returned.size !== tables.length || tables.some(t => !returned.has(t.trim().toUpperCase()))) {
+          throw new Error('预检结果与所选源表不一致，已阻止重跑')
+        }
+      }
+      return counts.filter(c => c.rows > 0)
+    },
     startRun(row) {
       const fullIncr = row.syncMode === 'FULL_PLUS_INCR'
       const incrOnly = row.syncMode === 'INCREMENTAL'
       const tip = fullIncr
-        ? `启动「全量+增量」任务「${row.taskName}」？已有成功全量时直接续传增量，否则先全量后自动链增量`
+        ? `启动「全量+增量」任务「${row.taskName}」？每次启动都会先执行全量，成功后再自动启动增量同步。`
         : incrOnly
           ? `启动增量任务「${row.taskName}」？${row.lastScn ? '从断点 SCN ' + row.lastScn + ' 续传' : '无断点时从任务配置/全量凭证起点开始'}`
           : `执行全量迁移任务「${row.taskName}」？迁移前会按任务配置决定是否 TRUNCATE 目标表`
-      const doLaunch = () => {
-        migrateApi.startRun(row.id).then(() => {
+      const doLaunch = (allowNonEmptyTargets) => {
+        migrateApi.startRun(row.id, { allowNonEmptyTargets: !!allowNonEmptyTargets }).then(() => {
           this.$message.success('已启动')
           this.activeTab = 'run'
           this.runQuery.taskId = row.id
@@ -720,22 +734,21 @@ export default {
       }
       // 仅增量不清表，无需检查目标表数据量
       if (incrOnly) {
-        this.$confirm(tip, '提示', { type: 'warning' }).then(doLaunch).catch(() => {})
+        this.$confirm(tip, '提示', { type: 'warning' }).then(() => doLaunch(false)).catch(() => {})
         return
       }
-      // 全量 / 全量+增量：启动前检查目标表是否已有数据，有则二次确认
+      // 全量 / 全量+增量：启动前检查目标表是否已有数据，检查失败不得继续启动。
       migrateApi.targetRowCounts(row.id).then(counts => {
-        const nonEmpty = (counts || []).filter(c => (c.rows || 0) > 0)
+        const nonEmpty = this.checkedTargets(counts)
         if (nonEmpty.length) {
           const list = nonEmpty.map(c => c.table).join('、')
-          this.$confirm(`以下目标表已有数据：${list}，请确认是否还需要全量同步？`, '目标表已有数据', { type: 'warning' })
-            .then(doLaunch).catch(() => {})
+          this.$confirm(`以下目标表已有数据：${list}，确认覆盖这些已有数据并继续全量同步？`, '目标表已有数据', { type: 'warning' })
+            .then(() => doLaunch(true)).catch(() => {})
         } else {
-          this.$confirm(tip, '提示', { type: 'warning' }).then(doLaunch).catch(() => {})
+          this.$confirm(tip, '提示', { type: 'warning' }).then(() => doLaunch(false)).catch(() => {})
         }
-      }).catch(() => {
-        // 检查接口异常：兜底回原确认，不阻断启动
-        this.$confirm(tip, '提示', { type: 'warning' }).then(doLaunch).catch(() => {})
+      }).catch(err => {
+        this.$message.error((err && err.message) || '目标表预检失败，已阻止启动')
       })
     },
     cancelRun(row) {
@@ -812,7 +825,15 @@ export default {
         : '重跑选中的 ' + tables.length + ' 张表？将生成新的执行记录，只迁移这些表；truncate 按任务配置执行且只作用于这些表。'
       this.$confirm(tip, '重跑确认', { type: 'warning' }).then(() => {
         this.retrying = true
-        migrateApi.retryRun(taskId, tables).then(runId => {
+        migrateApi.targetRowCounts(taskId, tables).then(counts => {
+          const nonEmpty = this.checkedTargets(counts, tables)
+          if (nonEmpty.length) {
+            const list = nonEmpty.map(c => c.table).join('、')
+            return this.$confirm(`以下重跑目标表已有数据：${list}，确认覆盖并继续？`, '目标表已有数据', { type: 'warning' })
+              .then(() => migrateApi.retryRun(taskId, tables, { allowNonEmptyTargets: true }))
+          }
+          return migrateApi.retryRun(taskId, tables, { allowNonEmptyTargets: false })
+        }).then(runId => {
           this.$message.success('已启动重跑，新执行记录 run ' + runId)
           this.resultDialog = false
           // 切到运行历史并直接打开新 run 明细

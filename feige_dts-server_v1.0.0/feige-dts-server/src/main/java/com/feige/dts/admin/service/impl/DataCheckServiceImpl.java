@@ -45,7 +45,6 @@ import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -156,6 +155,9 @@ public class DataCheckServiceImpl implements DataCheckService {
 
     @PreDestroy
     public void shutdown() {
+        runningHandles.values().forEach(DataCheckEngine.RunHandle::cancel);
+        runningRepairHandles.values().forEach(DataCheckEngine.RunHandle::cancel);
+        repairExecutor.shutdown();
         runExecutor.shutdownNow();
     }
 
@@ -332,8 +334,11 @@ public class DataCheckServiceImpl implements DataCheckService {
             AtomicInteger progressTick = new AtomicInteger();
             // 表级进度落库节流：srcTable -> 上次落库时间戳（每表 ≥1 秒写一次）
             final ConcurrentHashMap<String, Long> lastProgressWrite = new ConcurrentHashMap<>();
+            // 校验阶段只读，所有表成功完成后才允许进入自动修复，避免后续表失败时已部分写入。
+            CheckConfig compareOnly = JSON.parseObject(JSON.toJSONString(cfg), CheckConfig.class);
+            compareOnly.setAutoRepair(false);
             DataCheckEngine engine = new DataCheckEngine(src, tgt, srcIsOracle,
-                    task.getSrcSchema(), task.getTgtSchema(), cfg, parseTableConfigs(task.getTableConfig()),
+                    task.getSrcSchema(), task.getTgtSchema(), compareOnly, parseTableConfigs(task.getTableConfig()),
                     handle,
                     new DataCheckEngine.CheckResultSink() {
                         @Override
@@ -409,6 +414,7 @@ public class DataCheckServiceImpl implements DataCheckService {
                                 UpdateWrapper<DatacheckTableResult> uw = new UpdateWrapper<>();
                                 uw.eq("run_id", runId).eq("src_table", result.getSrcTable())
                                         .set("status", e.getStatus())
+                                        .set("tgt_table", e.getTgtTable())
                                         .set("check_mode", e.getCheckMode())
                                         .set("pk_columns", e.getPkColumns())
                                         .set("src_rows", e.getSrcRows())
@@ -436,7 +442,9 @@ public class DataCheckServiceImpl implements DataCheckService {
                                     saveDiffPkRows(runId, task.getId(), result);
                                 }
                             } catch (Exception e) {
-                                log.warn("[DataCheck] 表结果落库失败 {}: {}", result.getSrcTable(), e.getMessage());
+                                result.setStatus(TableCheckResult.STATUS_ERROR);
+                                result.setError("校验结果保存失败：" + result.getSrcTable() + " " + e.getMessage());
+                                log.error("[DataCheck] 表结果落库失败 {}", result.getSrcTable(), e);
                             }
                         }
 
@@ -502,6 +510,16 @@ public class DataCheckServiceImpl implements DataCheckService {
             double matchRate = outcome.totalTables > 0
                     ? Math.round(match * 1000.0 / outcome.totalTables) / 10.0 : 0.0;
 
+            if (handle.isCancelled()) {
+                outcome.status = DatacheckRun.STATUS_CANCELED;
+            } else if (!DatacheckRun.STATUS_CANCELED.equals(outcome.status)
+                    && (error > 0 || outcome.results.size() != outcome.totalTables
+                    || !DatacheckRun.STATUS_SUCCESS.equals(outcome.status))) {
+                outcome.status = DatacheckRun.STATUS_FAILED;
+                if (StringUtils.isBlank(outcome.error)) {
+                    outcome.error = "校验未完整执行，错误表数：" + error + "，完成：" + outcome.results.size() + "/" + outcome.totalTables;
+                }
+            }
             // 报告
             String srcDesc = describe(src, task.getSrcSchema());
             String tgtDesc = describe(tgt, task.getTgtSchema());
@@ -510,8 +528,8 @@ public class DataCheckServiceImpl implements DataCheckService {
 
             DatacheckRun update = new DatacheckRun();
             update.setId(runId);
-            update.setStatus("CANCELED".equals(outcome.status)
-                    ? DatacheckRun.STATUS_CANCELED : DatacheckRun.STATUS_SUCCESS);
+            update.setStatus(outcome.status);
+            update.setErrorMsg(truncate(outcome.error, 1000));
             update.setTotalTables(outcome.totalTables);
             update.setDoneTables(outcome.results.size());
             update.setContentChecked(contentChecked);
@@ -534,7 +552,7 @@ public class DataCheckServiceImpl implements DataCheckService {
             log.info("[DataCheck] run={} 完成 status={} 总表={} 一致={} 差异={} 无主键={}",
                     runId, update.getStatus(), outcome.totalTables, match, diff, noPk);
             // 自动修复闭环：autoRepair 开启且校验正常结束时，对差异表行级修复 + 复检
-            if (cfg.isAutoRepair() && !DatacheckRun.STATUS_CANCELED.equals(update.getStatus())) {
+            if (cfg.isAutoRepair() && DatacheckRun.STATUS_SUCCESS.equals(update.getStatus()) && !handle.isCancelled()) {
                 try {
                     runAutoRepairLoop(runId, task, cfg, src, tgt, srcIsOracle, outcome, handle);
                 } catch (Exception e) {
@@ -678,7 +696,7 @@ public class DataCheckServiceImpl implements DataCheckService {
                 row.setCreateTime(now);
                 diffRowMapper.insert(row);
             } catch (Exception e) {
-                log.warn("[DataCheck] 差异明细落库失败 {} {}: {}", result.getSrcTable(), d.getDiffType(), e.getMessage());
+                throw new IllegalStateException("差异明细落库失败：" + result.getSrcTable() + " " + d.getDiffType(), e);
             }
         }
     }
@@ -705,9 +723,15 @@ public class DataCheckServiceImpl implements DataCheckService {
         if (!cfg.isCheckRowContent()) {
             throw new IllegalArgumentException("修复必须开启行内容对比");
         }
-        if (req != null && Boolean.TRUE.equals(req.getDeleteExtra())) {
-            cfg = JSON.parseObject(JSON.toJSONString(cfg), CheckConfig.class);
-            cfg.setRepairDeleteExtra(true);
+        if (req == null || req.getRunId() == null || req.getTables() == null || req.getTables().isEmpty()) {
+            throw new IllegalArgumentException("请从原校验执行记录中选择要修复的表");
+        }
+        cfg.setRepairDeleteExtra(manualDeleteEnabled(req));
+        final Long runId = req.getRunId();
+        DatacheckRun run = runMapper.selectById(runId);
+        if (run == null || !taskId.equals(run.getTaskId()) || !DatacheckRun.STATUS_SUCCESS.equals(run.getStatus())
+                || run.getStartTime() == null || runningHandles.containsKey(runId)) {
+            throw new IllegalArgumentException("请选择本任务已成功结束的校验记录");
         }
         JobDatasource src = requireDatasource(task.getSrcDsId(), null);
         JobDatasource tgt = requireDatasource(task.getTgtDsId(), "mysql");
@@ -715,55 +739,86 @@ public class DataCheckServiceImpl implements DataCheckService {
         if (!isOracle(src) && !isMysql(src)) {
             throw new IllegalArgumentException("源数据源仅支持 Oracle / MySQL");
         }
-        List<String> tables = req != null && req.getTables() != null && !req.getTables().isEmpty()
-                ? req.getTables() : null;
-        if (tables == null) {
-            throw new IllegalArgumentException("请指定要修复的表");
+        for (Date changed : new Date[]{task.getUpdateTime(), src.getUpdateDate(), tgt.getUpdateDate()}) {
+            if (changed != null && changed.after(run.getStartTime())) {
+                throw new IllegalArgumentException("任务或数据源已变更，请重新校验后再修复");
+            }
         }
-        // 从最近一次校验结果按表名（忽略大小写）匹配真实 tgt_table，避免大小写不一致
-        Map<String, String> tgtTableMap = loadLatestTgtTables(taskId);
-        List<TableCheckResult> candidates = new ArrayList<>();
-        for (String t : tables) {
-            TableCheckResult c = new TableCheckResult();
-            c.setSrcTable(t);
-            String tgtName = tgtTableMap.get(t.toLowerCase());
-            c.setTgtTable(tgtName != null ? tgtName : t);
-            candidates.add(c);
+        LambdaQueryWrapper<DatacheckTableResult> tq = new LambdaQueryWrapper<>();
+        tq.eq(DatacheckTableResult::getRunId, runId).in(DatacheckTableResult::getSrcTable, req.getTables());
+        List<TableCheckResult> candidates = repairCandidates(req.getTables(), tableResultMapper.selectList(tq),
+                parseTableConfigs(task.getTableConfig()));
+        DataCheckEngine.RunHandle handle = new DataCheckEngine.RunHandle();
+        long batchId = registerRepair(handle);
+        try {
+            repairExecutor.execute(() -> {
+                try {
+                    repairBatch(batchId, runId, task, cfg, src, tgt, srcIsOracle, candidates, 1,
+                            DatacheckRepair.TRIGGER_MANUAL, handle);
+                } finally {
+                    runningRepairHandles.remove(batchId, handle);
+                }
+            });
+        } catch (RuntimeException ex) {
+            runningRepairHandles.remove(batchId, handle);
+            throw ex;
         }
-        final CheckConfig cfgRef = cfg;
-        final JobDatasource srcRef = src;
-        final JobDatasource tgtRef = tgt;
-        final long batchId = System.currentTimeMillis();
-        repairExecutor.submit(() -> repairBatch(batchId, taskId, null, task, cfgRef, srcRef, tgtRef,
-                srcIsOracle, candidates, 1, DatacheckRepair.TRIGGER_MANUAL,
-                new DataCheckEngine.RunHandle()));
         return batchId;
     }
 
-    /** 该任务最近一次校验的表名映射（src_table 小写 → tgt_table），用于手动修复对齐目标表名大小写 */
-    private Map<String, String> loadLatestTgtTables(Long taskId) {
-        Map<String, String> map = new HashMap<>();
-        try {
-            LambdaQueryWrapper<DatacheckRun> rq = new LambdaQueryWrapper<>();
-            rq.eq(DatacheckRun::getTaskId, taskId)
-                    .in(DatacheckRun::getStatus, DatacheckRun.STATUS_SUCCESS, DatacheckRun.STATUS_CANCELED)
-                    .orderByDesc(DatacheckRun::getId)
-                    .last("limit 1");
-            DatacheckRun run = runMapper.selectOne(rq);
-            if (run == null) {
-                return map;
+    static boolean manualDeleteEnabled(DatacheckRepairReq req) {
+        if (!Boolean.TRUE.equals(req.getDeleteExtra())) {
+            return false;
+        }
+        if (!Boolean.TRUE.equals(req.getConfirmDeleteExtra())) {
+            throw new IllegalArgumentException("删除目标端多余数据需要单独确认");
+        }
+        return true;
+    }
+
+    static List<TableCheckResult> repairCandidates(List<String> tables, List<DatacheckTableResult> results,
+                                                    List<CheckTableConfig> configs) {
+        Map<String, DatacheckTableResult> bySource = new HashMap<>();
+        for (DatacheckTableResult result : results) {
+            if (bySource.put(result.getSrcTable(), result) != null) {
+                throw new IllegalArgumentException("校验结果存在重复映射，请重新校验");
             }
-            LambdaQueryWrapper<DatacheckTableResult> tq = new LambdaQueryWrapper<>();
-            tq.eq(DatacheckTableResult::getRunId, run.getId());
-            for (DatacheckTableResult tr : tableResultMapper.selectList(tq)) {
-                if (tr.getSrcTable() != null && tr.getTgtTable() != null) {
-                    map.putIfAbsent(tr.getSrcTable().toLowerCase(), tr.getTgtTable());
+        }
+        List<TableCheckResult> candidates = new ArrayList<>();
+        for (String table : tables) {
+            DatacheckTableResult row = bySource.remove(table);
+            if (StringUtils.isBlank(table) || row == null || StringUtils.isBlank(row.getTgtTable())
+                    || !DatacheckTableResult.TABLE_STATUS_DONE.equals(row.getStatus())
+                    || !(TableCheckResult.STATUS_DIFF.equals(row.getContentStatus())
+                    || TableCheckResult.STATUS_DIFF_OVERFLOW.equals(row.getContentStatus())
+                    || (TableCheckResult.STATUS_MATCH.equals(row.getContentStatus()) && Boolean.FALSE.equals(row.getRowCountMatch())))) {
+                throw new IllegalArgumentException("原校验记录中没有可修复的唯一映射，请重新校验：" + table);
+            }
+            String expected = table;
+            if (configs != null) {
+                for (CheckTableConfig tc : configs) {
+                    if (table.equalsIgnoreCase(tc.getSrcTable()) && StringUtils.isNotBlank(tc.getTgtTable())) {
+                        expected = tc.getTgtTable().trim();
+                    }
                 }
             }
-        } catch (Exception e) {
-            log.warn("[Repair] 加载最近校验表名映射失败 taskId={}: {}", taskId, e.getMessage());
+            if (!expected.equalsIgnoreCase(row.getTgtTable())) {
+                throw new IllegalArgumentException("目标表映射与校验记录不符，请重新校验：" + table);
+            }
+            TableCheckResult candidate = new TableCheckResult();
+            candidate.setSrcTable(row.getSrcTable());
+            candidate.setTgtTable(row.getTgtTable());
+            candidates.add(candidate);
         }
-        return map;
+        return candidates;
+    }
+
+    private final java.util.concurrent.atomic.AtomicLong lastBatchId = new java.util.concurrent.atomic.AtomicLong();
+
+    private long registerRepair(DataCheckEngine.RunHandle handle) {
+        long batchId = lastBatchId.updateAndGet(last -> Math.max(System.currentTimeMillis(), last + 1));
+        runningRepairHandles.put(batchId, handle);
+        return batchId;
     }
 
     @Override
@@ -791,6 +846,7 @@ public class DataCheckServiceImpl implements DataCheckService {
         }
         Map<String, Object> res = new HashMap<>(8);
         res.put("batchId", batchId);
+        res.put("active", runningRepairHandles.containsKey(batchId));
         res.put("records", rows);
         res.put("total", rows.size());
         res.put("running", running);
@@ -833,26 +889,26 @@ public class DataCheckServiceImpl implements DataCheckService {
     private void runAutoRepairLoop(Long runId, DatacheckTask task, CheckConfig cfg,
                                    JobDatasource src, JobDatasource tgt, boolean srcIsOracle,
                                    DataCheckEngine.RunOutcome outcome, DataCheckEngine.RunHandle handle) {
-        long batchId = System.currentTimeMillis();
         List<TableCheckResult> pending = new ArrayList<>();
         for (TableCheckResult r : outcome.results) {
             if (isRepairCandidate(r)) {
                 pending.add(r);
             }
         }
-        recordSkips(batchId, runId, task.getId(), outcome.results, 1);
-        log.info("[Repair] run={} 自动修复启动，候选 {} 张表，batch={}", runId, pending.size(), batchId);
-        int maxRounds = Math.max(1, cfg.getRepairMaxRounds());
-        for (int round = 1; round <= maxRounds && !pending.isEmpty(); round++) {
-            if (handle.isCancelled()) {
-                break;
+        long batchId = registerRepair(handle);
+        try {
+            recordSkips(batchId, runId, task.getId(), outcome.results, 1);
+            log.info("[Repair] run={} 自动修复启动，候选 {} 张表，batch={}", runId, pending.size(), batchId);
+            int maxRounds = Math.max(1, cfg.getRepairMaxRounds());
+            for (int round = 1; round <= maxRounds && !pending.isEmpty() && !handle.isCancelled(); round++) {
+                pending = repairBatch(batchId, runId, task, cfg, src, tgt, srcIsOracle,
+                        pending, round, DatacheckRepair.TRIGGER_AUTO, handle);
             }
-            List<TableCheckResult> stillDiff = repairBatch(batchId, runId, task.getId(), task, cfg,
-                    src, tgt, srcIsOracle, pending, round, DatacheckRepair.TRIGGER_AUTO, handle);
-            pending = stillDiff;
-        }
-        if (!pending.isEmpty()) {
-            log.warn("[Repair] run={} 修复轮次耗尽仍有 {} 张表不一致，需人工介入", runId, pending.size());
+            if (!pending.isEmpty() && !handle.isCancelled()) {
+                log.warn("[Repair] run={} 修复轮次耗尽仍有 {} 张表不一致，需人工介入", runId, pending.size());
+            }
+        } finally {
+            runningRepairHandles.remove(batchId, handle);
         }
     }
 
@@ -906,44 +962,43 @@ public class DataCheckServiceImpl implements DataCheckService {
     /**
      * 修复一批表（并发），逐表修复 + 复检。返回复检仍 DIFF 的表（供下一轮）。
      */
-    private List<TableCheckResult> repairBatch(long batchId, Long taskId, Long runId, DatacheckTask task,
+    private List<TableCheckResult> repairBatch(long batchId, Long runId, DatacheckTask task,
                                                CheckConfig cfg, JobDatasource src, JobDatasource tgt,
                                                boolean srcIsOracle, List<TableCheckResult> candidates,
                                                int round, String triggerType, DataCheckEngine.RunHandle handle) {
-        DataCheckEngine.RunHandle repairHandle = handle != null ? handle : new DataCheckEngine.RunHandle();
-        if (handle == null) {
-            runningRepairHandles.put(batchId, repairHandle);
-        }
+        ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, cfg.getRepairConcurrency()));
+        List<Future<TableCheckResult>> futures = new ArrayList<>();
         try {
-            int concurrency = Math.max(1, cfg.getRepairConcurrency());
-            ExecutorService pool = Executors.newFixedThreadPool(concurrency);
-            Map<Future<TableCheckResult>, TableCheckResult> futures = new LinkedHashMap<>();
-            try {
-                for (TableCheckResult c : candidates) {
-                    futures.put(pool.submit(() -> repairOne(batchId, taskId, runId, task, cfg,
-                            src, tgt, srcIsOracle, c, round, triggerType, repairHandle)), c);
-                }
-            } finally {
-                pool.shutdown();
+            for (TableCheckResult c : candidates) {
+                futures.add(pool.submit(() -> repairOne(batchId, task.getId(), runId, task, cfg,
+                        src, tgt, srcIsOracle, c, round, triggerType, handle)));
             }
-            List<TableCheckResult> stillDiff = new ArrayList<>();
-            for (Map.Entry<Future<TableCheckResult>, TableCheckResult> e : futures.entrySet()) {
-                try {
-                    TableCheckResult re = e.getKey().get();
-                    if (re != null && !TableCheckResult.STATUS_MATCH.equals(re.getStatus())
-                            && !TableCheckResult.STATUS_DIFF_OVERFLOW.equals(re.getStatus())) {
-                        stillDiff.add(e.getValue());
-                    }
-                } catch (Exception ex) {
-                    log.warn("[Repair] 单表修复任务异常: {}", ex.getMessage());
-                }
-            }
-            return stillDiff;
         } finally {
-            if (handle == null) {
-                runningRepairHandles.remove(batchId);
+            pool.shutdown();
+        }
+        List<TableCheckResult> stillDiff = new ArrayList<>();
+        boolean interrupted = false;
+        for (Future<TableCheckResult> future : futures) {
+            while (true) {
+                try {
+                    TableCheckResult re = future.get();
+                    if (re != null && isRepairCandidate(re)) {
+                        stillDiff.add(re);
+                    }
+                    break;
+                } catch (InterruptedException ex) {
+                    handle.cancel();
+                    interrupted = true;
+                } catch (java.util.concurrent.ExecutionException ex) {
+                    log.error("[Repair] batch={} 单表修复任务异常", batchId, ex.getCause());
+                    break;
+                }
             }
         }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        return stillDiff;
     }
 
     /**
@@ -963,78 +1018,65 @@ public class DataCheckServiceImpl implements DataCheckService {
         rec.setRoundNo(round);
         rec.setStatus(DatacheckRepair.STATUS_RUNNING);
         rec.setStartTime(new Date());
-        try {
-            repairMapper.insert(rec);
-        } catch (Exception e) {
-            log.warn("[Repair] 修复记录插入失败 {}: {}", candidate.getSrcTable(), e.getMessage());
+        if (repairMapper.insert(rec) != 1 || rec.getId() == null) {
+            throw new IllegalStateException("无法创建修复记录，已阻止写入");
         }
         try {
-            // 全量校验已边校验边修过的表：不再重扫，直接复检确认
-            // 仅当 inline 修复全程未失败才跳过重扫；中途失败则强制 RepairEngine 兜底
-            // 注意：inline 修复只补缺失/改差异，从不删除目标端增多行；
-            // 勾选「删除目标端增多行」时必须走 RepairEngine 完整修复，不能短路跳过
-            boolean inlineDone = cfg != null && !cfg.isRepairDeleteExtra()
-                    && (candidate.getRepairedInsert() + candidate.getRepairedUpdate()) > 0
-                    && !candidate.isInlineRepairFailed();
-            String repairStatus;
-            if (inlineDone) {
-                repairStatus = DatacheckRepair.STATUS_SUCCESS;
-                rec.setStatus(repairStatus);
-                rec.setInsertRows((long) candidate.getRepairedInsert());
-                rec.setUpdateRows((long) candidate.getRepairedUpdate());
-                rec.setCheckedRows(candidate.getSrcRows());
-                rec.setTotalRows(candidate.getSrcRows());
-                log.info("[Repair] {} 校验阶段已修复 补={} 改={}，直接复检",
-                        candidate.getSrcTable(), candidate.getRepairedInsert(), candidate.getRepairedUpdate());
-            } else {
-                RepairEngine engine = new RepairEngine(src, tgt, srcIsOracle,
-                        task.getSrcSchema(), task.getTgtSchema(), cfg,
-                        () -> {
-                            if (handle.isCancelled()) {
-                                throw new CheckCancelledException();
-                            }
-                        },
-                        (total, checked, ins, upd, del) ->
-                                updateRepairProgress(rec.getId(), total, checked, ins, upd, del),
-                        colMapOf(task, candidate.getSrcTable()));
-                RepairEngine.RepairStat stat = engine.repairTable(candidate.getSrcTable(), candidate.getTgtTable());
-                repairStatus = stat.status;
-                rec.setStatus(stat.status);
-                rec.setErrorMsg(stat.error);
-                rec.setTotalRows(stat.totalRows);
-                rec.setCheckedRows(stat.checkedRows);
-                rec.setInsertRows(stat.insertRows);
-                rec.setUpdateRows(stat.updateRows);
-                rec.setDeleteRows(stat.deleteRows);
+            if (handle.isCancelled()) {
+                throw new CheckCancelledException();
             }
+            if (runId == null || StringUtils.isBlank(candidate.getTgtTable())) {
+                throw new IllegalArgumentException("缺少校验记录或目标表映射，已阻止修复");
+            }
+            RepairEngine engine = new RepairEngine(src, tgt, srcIsOracle,
+                    task.getSrcSchema(), task.getTgtSchema(), cfg,
+                    () -> {
+                        if (handle.isCancelled()) {
+                            throw new CheckCancelledException();
+                        }
+                    },
+                    (total, checked, ins, upd, del) ->
+                            updateRepairProgress(rec.getId(), total, checked, ins, upd, del),
+                    colMapOf(task, candidate.getSrcTable()));
+            RepairEngine.RepairStat stat = engine.repairTable(candidate.getSrcTable(), candidate.getTgtTable());
+            String repairStatus = stat.status;
+            rec.setStatus(stat.status);
+            rec.setErrorMsg(stat.error);
+            rec.setTotalRows(stat.totalRows);
+            rec.setCheckedRows(stat.checkedRows);
+            rec.setInsertRows(stat.insertRows);
+            rec.setUpdateRows(stat.updateRows);
+            rec.setDeleteRows(stat.deleteRows);
             if (DatacheckRepair.STATUS_SUCCESS.equals(repairStatus)) {
-                markDiffRowsFixed(taskId, runId, candidate.getSrcTable(), cfg.isRepairDeleteExtra());
-                // 修复闭环的对齐删除行数回写表级结果（以本次修复为准）
-                if (rec.getDeleteRows() != null && rec.getDeleteRows() > 0) {
-                    try {
-                        UpdateWrapper<DatacheckTableResult> uw = new UpdateWrapper<>();
-                        uw.eq("run_id", runId)
-                                .eq("src_table", candidate.getSrcTable())
-                                .set("repaired_delete", rec.getDeleteRows());
-                        tableResultMapper.update(null, uw);
-                    } catch (Exception ex) {
-                        log.warn("[Repair] {} 回写删除行数失败: {}", candidate.getSrcTable(), ex.getMessage());
-                    }
+                UpdateWrapper<DatacheckTableResult> counts = new UpdateWrapper<>();
+                counts.eq("run_id", runId).eq("src_table", candidate.getSrcTable())
+                        .eq("tgt_table", candidate.getTgtTable())
+                        .setSql("repaired_insert = COALESCE(repaired_insert,0) + " + stat.insertRows
+                                + ", repaired_update = COALESCE(repaired_update,0) + " + stat.updateRows
+                                + ", repaired_delete = COALESCE(repaired_delete,0) + " + stat.deleteRows);
+                tableResultMapper.update(null, counts);
+                if (handle.isCancelled()) {
+                    throw new CheckCancelledException();
                 }
                 TableCheckResult re = recheckTable(task, cfg, src, tgt, srcIsOracle,
                         candidate.getSrcTable(), candidate.getTgtTable(), handle);
-                if (re != null) {
-                    boolean matched = TableCheckResult.STATUS_MATCH.equals(re.getStatus());
-                    rec.setRecheckStatus(matched ? DatacheckRepair.RECHECK_MATCH : DatacheckRepair.RECHECK_DIFF);
-                    rec.setRecheckDiff(re.getDiffRows() + re.getMissingRows() + re.getExtraRows());
-                    updateTableResultRecheck(runId, re);
-                    rec.setEndTime(new Date());
-                    repairMapper.updateById(rec);
-                    log.info("[Repair] {} 修复完成 补={} 改={} 删={} 复检={}",
-                            candidate.getSrcTable(), rec.getInsertRows(), rec.getUpdateRows(), rec.getDeleteRows(),
-                            rec.getRecheckStatus());
-                    return re;
+                if (handle.isCancelled()) {
+                    throw new CheckCancelledException();
                 }
+                boolean matched = TableCheckResult.STATUS_MATCH.equals(re.getStatus());
+                if (!matched && !TableCheckResult.STATUS_DIFF.equals(re.getStatus())) {
+                    throw new IllegalStateException("复检未完成：" + re.getStatus() + " " + re.getError());
+                }
+                rec.setRecheckStatus(matched ? DatacheckRepair.RECHECK_MATCH : DatacheckRepair.RECHECK_DIFF);
+                rec.setRecheckDiff(re.getDiffRows() + re.getMissingRows() + re.getExtraRows());
+                updateTableResultRecheck(runId, re);
+                markDiffRowsFixed(taskId, runId, re, cfg.isRepairDeleteExtra());
+                rec.setEndTime(new Date());
+                repairMapper.updateById(rec);
+                log.info("[Repair] {} 修复完成 补={} 改={} 删={} 复检={}",
+                        candidate.getSrcTable(), rec.getInsertRows(), rec.getUpdateRows(), rec.getDeleteRows(),
+                        rec.getRecheckStatus());
+                return re;
             } else if (DatacheckRepair.STATUS_SKIP_NOPK.equals(repairStatus)
                     || DatacheckRepair.STATUS_FAILED.equals(repairStatus)) {
                 log.warn("[Repair] {} 修复未成功: {} {}", candidate.getSrcTable(), repairStatus, rec.getErrorMsg());
@@ -1073,32 +1115,34 @@ public class DataCheckServiceImpl implements DataCheckService {
         }
     }
 
-    /** 修复成功后回写差异明细状态：不删额外行时 TGT_EXTRA 置 SKIPPED，其余 FIXED */
-    private void markDiffRowsFixed(Long taskId, Long runId, String srcTable, boolean deleteExtra) {
-        try {
-            UpdateWrapper<DatacheckDiffRow> uw = new UpdateWrapper<>();
-            uw.eq("task_id", taskId).eq("src_table", srcTable)
-                    .eq("repair_status", DatacheckDiffRow.REPAIR_PENDING)
-                    .set("repair_status", DatacheckDiffRow.REPAIR_FIXED);
-            if (runId != null) {
-                uw.eq("run_id", runId);
-            }
-            uw.ne("diff_type", DatacheckDiffRow.TYPE_TGT_EXTRA);
-            diffRowMapper.update(null, uw);
-            if (!deleteExtra) {
-                UpdateWrapper<DatacheckDiffRow> uw2 = new UpdateWrapper<>();
-                uw2.eq("task_id", taskId).eq("src_table", srcTable)
-                        .eq("repair_status", DatacheckDiffRow.REPAIR_PENDING)
-                        .eq("diff_type", DatacheckDiffRow.TYPE_TGT_EXTRA)
-                        .set("repair_status", DatacheckDiffRow.REPAIR_SKIPPED);
-                if (runId != null) {
-                    uw2.eq("run_id", runId);
-                }
-                diffRowMapper.update(null, uw2);
-            }
-        } catch (Exception e) {
-            log.warn("[Repair] 差异明细状态回写失败 {}: {}", srcTable, e.getMessage());
+    /** 仅在全量复检确认该类差异已消失时回写，保留未解决项。 */
+    void markDiffRowsFixed(Long taskId, Long runId, TableCheckResult re, boolean deleteExtra) {
+        if (runId == null || (!TableCheckResult.STATUS_MATCH.equals(re.getStatus())
+                && !TableCheckResult.STATUS_DIFF.equals(re.getStatus()))) {
+            throw new IllegalArgumentException("缺少有效的复检结果");
         }
+        if (re.getMissingRows() == 0) {
+            updateDiffStatus(taskId, runId, re, DatacheckDiffRow.TYPE_TGT_MISSING, DatacheckDiffRow.REPAIR_FIXED);
+        }
+        if (re.getDiffRows() == 0) {
+            updateDiffStatus(taskId, runId, re, DatacheckDiffRow.TYPE_TGT_DIFF, DatacheckDiffRow.REPAIR_FIXED);
+        }
+        if (!deleteExtra || (re.getExtraRows() == 0 && re.getTgtRows() <= re.getSrcRows())) {
+            updateDiffStatus(taskId, runId, re, DatacheckDiffRow.TYPE_TGT_EXTRA,
+                    deleteExtra ? DatacheckDiffRow.REPAIR_FIXED : DatacheckDiffRow.REPAIR_SKIPPED);
+        }
+    }
+
+    private void updateDiffStatus(Long taskId, Long runId, TableCheckResult re, String type, String status) {
+        UpdateWrapper<DatacheckDiffRow> uw = new UpdateWrapper<>();
+        uw.eq("task_id", taskId).eq("run_id", runId).eq("src_table", re.getSrcTable())
+                .eq("tgt_table", re.getTgtTable()).eq("diff_type", type).set("repair_status", status);
+        if (DatacheckDiffRow.TYPE_TGT_EXTRA.equals(type) && DatacheckDiffRow.REPAIR_FIXED.equals(status)) {
+            uw.in("repair_status", DatacheckDiffRow.REPAIR_PENDING, DatacheckDiffRow.REPAIR_SKIPPED);
+        } else {
+            uw.eq("repair_status", DatacheckDiffRow.REPAIR_PENDING);
+        }
+        diffRowMapper.update(null, uw);
     }
 
     /** 复检单表：强制 full + 行数 + 内容对比 */
@@ -1113,6 +1157,7 @@ public class DataCheckServiceImpl implements DataCheckService {
             }
             rc.setCheckRowContent(true);
             rc.setCheckRowCount(true);
+            rc.setDetectExtra(true);
             // 复检只校验不修复，否则会边检边修导致闭环判断永远为 MATCH
             rc.setAutoRepair(false);
             TableChecker checker = new TableChecker(srcIsOracle, task.getSrcSchema(), task.getTgtSchema(),
@@ -1126,31 +1171,26 @@ public class DataCheckServiceImpl implements DataCheckService {
         } catch (CheckCancelledException e) {
             throw e;
         } catch (Exception e) {
-            log.warn("[Repair] 复检异常 {}: {}", srcTable, e.getMessage());
-            return null;
+            throw new IllegalStateException("复检异常：" + srcTable + " " + e.getMessage(), e);
         }
     }
 
     /** 复检结果回写表级对比记录 */
     private void updateTableResultRecheck(Long runId, TableCheckResult re) {
-        if (runId == null) {
-            return;
-        }
-        try {
-            UpdateWrapper<DatacheckTableResult> uw = new UpdateWrapper<>();
-            uw.eq("run_id", runId).eq("src_table", re.getSrcTable())
-                    .set("sampled_rows", re.getSampledRows())
-                    .set("compared_rows", re.getSampledRows())
-                    .set("matched_rows", re.getMatchedRows())
-                    .set("diff_rows", re.getDiffRows())
-                    .set("missing_rows", re.getMissingRows())
-                    .set("extra_rows", re.getExtraRows())
-                    .set("row_count_match", re.getRowCountMatch())
-                    .set("content_status", re.getStatus())
-                    .set("error_msg", truncate(re.getError(), 1000));
-            tableResultMapper.update(null, uw);
-        } catch (Exception e) {
-            log.warn("[Repair] 复检结果回写失败 {}: {}", re.getSrcTable(), e.getMessage());
+        UpdateWrapper<DatacheckTableResult> uw = new UpdateWrapper<>();
+        uw.eq("run_id", runId).eq("src_table", re.getSrcTable()).eq("tgt_table", re.getTgtTable())
+                .set("src_rows", re.getSrcRows()).set("tgt_rows", re.getTgtRows())
+                .set("sampled_rows", re.getSampledRows())
+                .set("compared_rows", re.getSampledRows())
+                .set("matched_rows", re.getMatchedRows())
+                .set("diff_rows", re.getDiffRows())
+                .set("missing_rows", re.getMissingRows())
+                .set("extra_rows", re.getExtraRows())
+                .set("row_count_match", re.getRowCountMatch())
+                .set("content_status", re.getStatus())
+                .set("error_msg", truncate(re.getError(), 1000));
+        if (tableResultMapper.update(null, uw) != 1) {
+            throw new IllegalStateException("复检结果未匹配唯一校验记录：" + re.getSrcTable());
         }
     }
 
@@ -1214,17 +1254,23 @@ public class DataCheckServiceImpl implements DataCheckService {
         }
     }
 
-    /** 解析任务表级配置 JSON（容错：空/坏数据返回 null，走全局配置） */
-    private java.util.List<CheckTableConfig> parseTableConfigs(String json) {
-        try {
-            if (StringUtils.isBlank(json)) {
-                return null;
-            }
-            return JSON.parseArray(json, CheckTableConfig.class);
-        } catch (Exception e) {
-            log.warn("[DataCheck] 表级配置解析失败（忽略，走全局配置）: {}", e.getMessage());
+    /** 空配置允许同名比较，配置损坏或重复则禁止猜测映射。 */
+    static List<CheckTableConfig> parseTableConfigs(String json) {
+        if (StringUtils.isBlank(json)) {
             return null;
         }
+        List<CheckTableConfig> configs = JSON.parseArray(json, CheckTableConfig.class);
+        if (configs == null) {
+            throw new IllegalArgumentException("无效的表映射配置");
+        }
+        java.util.Set<String> names = new java.util.TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        for (CheckTableConfig tc : configs) {
+            if (tc == null || StringUtils.isBlank(tc.getSrcTable()) || !names.add(tc.getSrcTable().trim())) {
+                throw new IllegalArgumentException("表映射存在空表名或重复源表，请检查任务配置");
+            }
+            tc.setSrcTable(tc.getSrcTable().trim());
+        }
+        return configs;
     }
 
     /** 任务表级配置中该表的列映射（无配置返回 null = 同名映射） */

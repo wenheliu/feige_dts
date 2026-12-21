@@ -56,6 +56,12 @@ public interface MigrateService {
     Long startRun(Long taskId, Long startScn);
 
     /**
+     * 启动迁移并显式声明是否已确认覆盖已有目标数据。
+     * 全量模式始终执行服务端目标表预检；allowNonEmptyTargets 仅可由用户确认后传 true。
+     */
+    Long startRun(Long taskId, Long startScn, boolean allowNonEmptyTargets);
+
+    /**
      * 续传增量（从断点 SCN 继续，不重新全量）。
      * 用于 FULL_PLUS_INCR 任务暂停增量后的恢复：只跑增量阶段。
      */
@@ -66,6 +72,9 @@ public interface MigrateService {
      * truncate 按任务配置执行，只作用于本次选中的表。
      */
     Long retryTables(Long taskId, List<String> tables);
+
+    /** 重跑指定表并显式声明是否确认覆盖已有目标数据。 */
+    Long retryTables(Long taskId, List<String> tables, boolean allowNonEmptyTargets);
 
     Boolean cancelRun(Long runId);
 
@@ -83,4 +92,7 @@ public interface MigrateService {
      * 每项 {table=表名, rows=0(空)/1(非空)}；目标表不存在等单表异常按 rows=0 返回。
      */
     List<Map<String, Object>> targetRowCounts(Long taskId);
+
+    /** 按源表集合检查目标表数据（重跑只检查选中映射）。 */
+    List<Map<String, Object>> targetRowCounts(Long taskId, List<String> sourceTables);
 }

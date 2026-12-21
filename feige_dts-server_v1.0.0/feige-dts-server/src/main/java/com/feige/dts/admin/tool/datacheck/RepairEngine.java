@@ -85,13 +85,37 @@ public class RepairEngine {
      */
     public RepairStat repairTable(String srcTable, String tgtTable) {
         RepairStat stat = new RepairStat();
+        try {
+            checkCancelled();
+        } catch (CheckCancelledException e) {
+            stat.status = "CANCELED";
+            stat.error = e.getMessage();
+            return stat;
+        }
         try (JdbcSession srcSession = JdbcSession.open(srcDs);
              JdbcSession tgtSession = JdbcSession.open(tgtDs)) {
-            Connection srcConn = srcSession.get();
             Connection tgtConn = tgtSession.get();
-            // 修复按批提交，目标端需要显式事务（Hikari 默认 autocommit=true，直接 commit 会报错）
             tgtConn.setAutoCommit(false);
+            try {
+                return repairInTransaction(srcSession.get(), tgtConn, srcTable, tgtTable, stat);
+            } catch (Exception failure) {
+                // 在归还连接前回滚当前批次；已成功提交的批次保留。
+                tgtConn.rollback();
+                throw failure;
+            }
+        } catch (CheckCancelledException e) {
+            stat.status = "CANCELED";
+            stat.error = e.getMessage();
+        } catch (Exception e) {
+            logger.error("[Repair] 修复失败", e);
+            stat.status = "FAILED";
+            stat.error = e.getMessage();
+        }
+        return stat;
+    }
 
+    private RepairStat repairInTransaction(Connection srcConn, Connection tgtConn, String srcTable,
+                                           String tgtTable, RepairStat stat) throws SQLException {
             // 1. 源端主键
             List<String> pkColumns = CheckSupport.getPk(srcConn, srcIsOracle, srcSchema, srcTable);
             if (pkColumns == null) {
@@ -154,8 +178,6 @@ public class RepairEngine {
                 Map<String, Map<String, Object>> tgtRows =
                         CheckSupport.fetchRowsByPkMapped(tgtConn, tgtRef, pkColumns, tgtPkColumns,
                                 pkBatch, false, false, batch, colMap);
-                stat.checkedRows += pkBatch.size();
-
                 List<Map<String, Object>> toUpsert = new ArrayList<>();
                 try {
                     for (List<Object> pkVals : pkBatch) {
@@ -176,36 +198,31 @@ public class RepairEngine {
                     tgtRows.clear();
                 }
 
-                if (!toUpsert.isEmpty()) {
-                    int[] counts = CheckSupport.execUpsert(tgtConn, plan.upsertSql, toUpsert,
-                            plan.writeCols, plan.sourceCols);
-                    stat.insertRows += counts[0];
-                    stat.updateRows += counts[1];
-                }
+                checkCancelled();
+                int[] counts = toUpsert.isEmpty() ? new int[2]
+                        : CheckSupport.execUpsert(tgtConn, plan.upsertSql, toUpsert, plan.writeCols, plan.sourceCols);
+                checkCancelled();
                 tgtConn.commit();
+                stat.checkedRows += pkBatch.size();
+                stat.insertRows += counts[0];
+                stat.updateRows += counts[1];
                 notifyProgress(stat);
             }
 
             // 4. 可选：以源为准对齐删除目标端增多行
             if (cfg.isRepairDeleteExtra()) {
-                stat.deleteRows += deleteExtraRows(srcConn, tgtConn, srcRef, tgtRef, pkColumns,
+                checkCancelled();
+                long deleted = deleteExtraRows(srcConn, tgtConn, srcRef, tgtRef, pkColumns,
                         tgtPkColumns, batch);
+                checkCancelled();
                 tgtConn.commit();
+                stat.deleteRows += deleted;
                 notifyProgress(stat);
             }
             return stat;
-        } catch (CheckCancelledException e) {
-            stat.status = "CANCELED";
-            return stat;
-        } catch (Exception e) {
-            logger.error("[Repair] 修复失败", e);
-            stat.status = "FAILED";
-            stat.error = e.getMessage();
-            return stat;
-        }
     }
 
-    /**，源端不存在的行分批 DELETE。返回删除行数。
+    /** 源端不存在的行分批 DELETE。返回删除行数。
      */
     private long deleteExtraRows(Connection srcConn, Connection tgtConn,
                                  String srcRef, String tgtRef,
@@ -249,6 +266,7 @@ public class RepairEngine {
                 String where = CheckSupport.buildInWhere(scanPk, toDelete, false);
                 try (PreparedStatement ps = tgtConn.prepareStatement(
                         "DELETE FROM " + tgtRef + " WHERE " + where)) {
+                    checkCancelled();
                     deleted += ps.executeUpdate();
                 }
             }

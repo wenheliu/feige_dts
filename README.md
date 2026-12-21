@@ -2,7 +2,7 @@
 
 #### 轻量级异构数据库迁移与一致性校验平台
 
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE) [![version](https://img.shields.io/badge/version-v1.0.0-brightgreen.svg)](https://github.com/) [![Java](https://img.shields.io/badge/Java-8-orange.svg)](https://www.oracle.com/java/) [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-2.1-brightgreen.svg)](https://spring.io/projects/spring-boot) [![Vue](https://img.shields.io/badge/Vue-2.6-41b883.svg)](https://v2.vuejs.org/) [![Element UI](https://img.shields.io/badge/Element%20UI-2.13-409EFF.svg)](https://element.eleme.io/)
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE) [![version](https://img.shields.io/badge/version-v1.0.1-brightgreen.svg)](https://github.com/wenheliu/feige_dts) [![Java](https://img.shields.io/badge/Java-8-orange.svg)](https://www.oracle.com/java/) [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-2.1-brightgreen.svg)](https://spring.io/projects/spring-boot) [![Vue](https://img.shields.io/badge/Vue-2.6-41b883.svg)](https://v2.vuejs.org/) [![Element UI](https://img.shields.io/badge/Element%20UI-2.13-409EFF.svg)](https://element.eleme.io/)
 
 支持 Oracle / MySQL 之间的表结构转换、全量数据搬迁与一致性校验，提供 Web 管理界面、任务进度跟踪与差异明细。
 

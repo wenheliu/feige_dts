@@ -715,8 +715,11 @@ public class TableChecker {
             // 批末 inline 修复（autocommit 逐批落库；失败则停用后续批修复，不影响校验）
             if (inlineRepair && !toUpsert.isEmpty()) {
                 try {
+                    // 取消后不得再开始一批 inline 写入；后续闭环会兜底复检。
+                    checkCancelled();
                     int[] counts = CheckSupport.execUpsert(tgtConn, inlinePlan.upsertSql, toUpsert,
                             inlinePlan.writeCols, inlinePlan.sourceCols);
+                    checkCancelled();
                     bs.repairedInsert = counts[0];
                     bs.repairedUpdate = counts[1];
                 } catch (SQLException e) {

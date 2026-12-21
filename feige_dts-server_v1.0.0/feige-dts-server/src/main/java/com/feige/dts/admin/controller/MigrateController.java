@@ -169,6 +169,18 @@ public class MigrateController extends BaseController {
         }
     }
 
+    @PostMapping("/task/{taskId}/target-rowcounts")
+    @ApiOperation("按源表集合检查目标端映射表行数")
+    public R<List<Map<String, Object>>> targetRowCounts(@PathVariable Long taskId,
+                                                         @RequestBody List<String> sourceTables) {
+        try {
+            return success(migrateService.targetRowCounts(taskId, sourceTables));
+        } catch (Exception e) {
+            log.error("[Migrate] 查询选中目标表行数失败", e);
+            return failed(e.getMessage());
+        }
+    }
+
     // ============================================
     // 执行
     // ============================================
@@ -177,7 +189,9 @@ public class MigrateController extends BaseController {
     @ApiOperation("启动迁移（body 可选：INCREMENTAL 模式携带 {\"startScn\":...} 手动指定增量起点）")
     public R<Long> startRun(@PathVariable Long taskId, @RequestBody(required = false) MigrateStartReq req) {
         try {
-            return success(migrateService.startRun(taskId, req == null ? null : req.getStartScn()));
+            return success(migrateService.startRun(taskId,
+                    req == null ? null : req.getStartScn(),
+                    req != null && Boolean.TRUE.equals(req.getAllowNonEmptyTargets())));
         } catch (Exception e) {
             log.error("[Migrate] 启动执行失败", e);
             return failed(e.getMessage());
@@ -199,7 +213,8 @@ public class MigrateController extends BaseController {
     @ApiOperation("重跑指定表（生成新 run，只跑选中表，truncate 只作用于选中表）")
     public R<Long> retryRun(@PathVariable Long taskId, @RequestBody MigrateRetryReq req) {
         try {
-            return success(migrateService.retryTables(taskId, req.getTables()));
+            return success(migrateService.retryTables(taskId, req.getTables(),
+                    Boolean.TRUE.equals(req.getAllowNonEmptyTargets())));
         } catch (Exception e) {
             log.error("[Migrate] 重跑失败", e);
             return failed(e.getMessage());

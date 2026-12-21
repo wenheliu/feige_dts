@@ -399,11 +399,43 @@ public class MigrateServiceImpl implements MigrateService {
 
     @Override
     public List<Map<String, Object>> targetRowCounts(Long taskId) {
+        return targetRowCounts(taskId, null);
+    }
+
+    @Override
+    public List<Map<String, Object>> targetRowCounts(Long taskId, List<String> sourceTables) {
         MigrateTask task = requireTask(taskId);
-        List<TableMapping> mappings = parseMappings(task.getTableMapping());
-        if (mappings.isEmpty()) {
+        List<TableMapping> allMappings = parseMappings(task.getTableMapping());
+        if (allMappings.isEmpty()) {
             throw new IllegalArgumentException("任务未配置表映射");
         }
+        List<TableMapping> mappings = allMappings;
+        if (sourceTables != null) {
+            if (sourceTables.isEmpty()) {
+                throw new IllegalArgumentException("预检源表集合不能为空");
+            }
+            java.util.Set<String> selected = new java.util.HashSet<>();
+            for (String source : sourceTables) {
+                if (source == null || source.trim().isEmpty()) {
+                    throw new IllegalArgumentException("预检源表名不能为空");
+                }
+                selected.add(source.trim().toUpperCase());
+            }
+            mappings = new ArrayList<>();
+            for (TableMapping mapping : allMappings) {
+                if (mapping.getSrcTable() != null
+                        && selected.contains(mapping.getSrcTable().trim().toUpperCase())) {
+                    mappings.add(mapping);
+                }
+            }
+            if (mappings.size() != selected.size()) {
+                throw new IllegalArgumentException("存在未找到的预检源表");
+            }
+        }
+        return probeTargets(task, mappings);
+    }
+
+    private List<Map<String, Object>> probeTargets(MigrateTask task, List<TableMapping> mappings) {
         JobDatasource tgt = requireDatasource(task.getTgtDsId());
         boolean tgtOracle = MigrateEngine.isOracle(tgt);
         String tgtSchema = task.getTgtSchema();
@@ -415,44 +447,106 @@ public class MigrateServiceImpl implements MigrateService {
             for (TableMapping m : mappings) {
                 String t = m.getTgtTable();
                 if (t == null || t.trim().isEmpty()) {
-                    continue;
+                    throw new IllegalArgumentException("目标表名不能为空：" + m.getSrcTable());
                 }
-                // 只需判断目标表是否为空：存在任意一行即非空，用 LIMIT 1 / ROWNUM=1 读到即停，避免 COUNT(*) 全表扫描
                 String sql = tgtOracle
                         ? "SELECT 1 FROM " + tgtSchema.trim().toUpperCase() + "." + t.trim().toUpperCase() + " WHERE ROWNUM = 1"
                         : "SELECT 1 FROM `" + tgtSchema.trim() + "`.`" + t.trim() + "` LIMIT 1";
                 long rows = 0;
-                try (Statement st = session.get().createStatement();
-                     ResultSet rs = st.executeQuery(sql)) {
+                try (Statement st = session.get().createStatement(); ResultSet rs = st.executeQuery(sql)) {
                     if (rs.next()) {
-                        rows = 1;   // 存在至少一行 → 非空
+                        rows = 1;
                     }
                 } catch (Exception e) {
-                    // 目标表可能尚未创建：按空处理，不阻断检查
-                    logger.warn("[Migrate] 检查目标表是否为空失败（按空处理）：{}，原因：{}", sql, e.getMessage());
+                    // 缺表、权限、连接和其它未知情况都必须阻止启动，不能按空表处理。
+                    throw new IllegalArgumentException("检查目标表是否为空失败（无法确认行数）："
+                            + tgtSchema.trim() + "." + t.trim() + "，原因：" + e.getMessage(), e);
                 }
                 Map<String, Object> item = new HashMap<>(4);
+                item.put("srcTable", m.getSrcTable());
                 item.put("table", t.trim());
                 item.put("rows", rows);
                 res.add(item);
             }
+        } catch (IllegalArgumentException e) {
+            throw e;
         } catch (Exception e) {
-            throw new IllegalArgumentException("查询目标表行数失败: " + e.getMessage());
+            throw new IllegalArgumentException("查询目标表行数失败: " + e.getMessage(), e);
         }
         return res;
     }
 
+    /** 使用本次执行的任务快照和映射复查，查不到目标表时不得提交执行。 */
+    private void ensureTargetPreflight(MigrateTask task, List<TableMapping> mappings,
+                                       boolean allowNonEmptyTargets) {
+        validatePreflightResults(probeTargets(task, mappings), mappings, allowNonEmptyTargets);
+    }
+
+    /** 纯内存预检结果校验，供离线回归测试复用。 */
+    static List<String> validatePreflightResults(List<Map<String, Object>> counts,
+                                                  List<TableMapping> mappings,
+                                                  boolean allowNonEmptyTargets) {
+        if (counts == null || counts.isEmpty()) {
+            throw new IllegalArgumentException("目标表行数检查无结果，拒绝启动");
+        }
+        List<String> nonEmpty = new ArrayList<>();
+        Map<String, Boolean> checked = new HashMap<>();
+        Map<String, Boolean> returnedSources = new HashMap<>();
+        for (Map<String, Object> item : counts) {
+            String source = item.get("srcTable") == null ? "" : String.valueOf(item.get("srcTable"));
+            String table = item.get("table") == null ? "" : String.valueOf(item.get("table"));
+            if (source.trim().isEmpty()) {
+                throw new IllegalArgumentException("目标表行数检查缺少源表映射，拒绝启动");
+            }
+            Object rows = item.get("rows");
+            if (table.trim().isEmpty() || !(rows instanceof Number)) {
+                throw new IllegalArgumentException("目标表行数检查返回无效结果，拒绝启动");
+            }
+            long n = ((Number) rows).longValue();
+            if (n < 0) {
+                throw new IllegalArgumentException("目标表行数检查返回非法值，拒绝启动：" + table);
+            }
+            checked.put(table.trim().toUpperCase(), Boolean.TRUE);
+            returnedSources.put(source.trim().toUpperCase(), Boolean.TRUE);
+            if (n > 0) {
+                nonEmpty.add(table.trim());
+            }
+        }
+        for (TableMapping mapping : mappings) {
+            if (mapping.getSrcTable() == null || mapping.getSrcTable().trim().isEmpty()
+                    || !returnedSources.containsKey(mapping.getSrcTable().trim().toUpperCase())) {
+                throw new IllegalArgumentException("目标表行数未检查到选中源表，拒绝启动："
+                        + mapping.getSrcTable());
+            }
+            if (mapping.getTgtTable() == null || mapping.getTgtTable().trim().isEmpty()
+                    || !checked.containsKey(mapping.getTgtTable().trim().toUpperCase())) {
+                throw new IllegalArgumentException("目标表行数未检查到，拒绝启动：" + mapping.getTgtTable());
+            }
+        }
+        if (!nonEmpty.isEmpty() && !allowNonEmptyTargets) {
+            throw new IllegalArgumentException("目标表已有数据，需显式确认覆盖后再启动："
+                    + String.join(", ", nonEmpty));
+        }
+        return nonEmpty;
+    }
+
     @Override
     public Long startRun(Long taskId, Long startScn) {
+        return startRun(taskId, startScn, false);
+    }
+
+    @Override
+    public Long startRun(Long taskId, Long startScn, boolean allowNonEmptyTargets) {
         MigrateTask task = requireTask(taskId);
         ensureNotTerminated(task);
         if (MigrateTask.MODE_FULL_PLUS_INCR.equals(task.getSyncMode())) {
-            return startFullPlusIncr(task);
+            return startFullPlusIncr(task, allowNonEmptyTargets);
         }
         if (MigrateTask.MODE_INCREMENTAL.equals(task.getSyncMode())) {
             return startIncrOnly(task, startScn);
         }
         List<TableMapping> mappings = prepareForRun(task);
+        ensureTargetPreflight(task, mappings, allowNonEmptyTargets);
         return createAndLaunchRun(task, mappings, "full", null);
     }
 
@@ -482,6 +576,10 @@ public class MigrateServiceImpl implements MigrateService {
      * 避免"已有凭证跳过全量直接续传"导致与用户预期不符。
      */
     private Long startFullPlusIncr(MigrateTask task) {
+        return startFullPlusIncr(task, false);
+    }
+
+    private Long startFullPlusIncr(MigrateTask task, boolean allowNonEmptyTargets) {
         ensureNotRunning(task.getId());
         JobDatasource src = requireDatasource(task.getSrcDsId());
         if (!MigrateEngine.isOracle(src)) {
@@ -491,6 +589,7 @@ public class MigrateServiceImpl implements MigrateService {
             throw new IllegalArgumentException("全量+增量必须一致性快照读（readMode=SNAPSHOT）");
         }
         List<TableMapping> mappings = prepareForRun(task);
+        ensureTargetPreflight(task, mappings, allowNonEmptyTargets);
         return createAndLaunchRun(task, mappings, "full", null);
     }
 
@@ -619,6 +718,11 @@ public class MigrateServiceImpl implements MigrateService {
 
     @Override
     public Long retryTables(Long taskId, List<String> tables) {
+        return retryTables(taskId, tables, false);
+    }
+
+    @Override
+    public Long retryTables(Long taskId, List<String> tables, boolean allowNonEmptyTargets) {
         if (tables == null || tables.isEmpty()) {
             throw new IllegalArgumentException("请指定要重跑的表");
         }
@@ -655,6 +759,7 @@ public class MigrateServiceImpl implements MigrateService {
         if (selected.isEmpty()) {
             throw new IllegalArgumentException("请指定要重跑的表");
         }
+        ensureTargetPreflight(task, selected, allowNonEmptyTargets);
         // 一致性快照任务（正向）：锚定最近 full run 的 start_scn 闪回读，
         // 重跑表与其余成功表保持同一快照点；旧 run 无 start_scn 或非 SNAPSHOT 则读当前态
         Long asOfScn = null;

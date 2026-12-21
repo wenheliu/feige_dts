@@ -22,4 +22,7 @@ public class MigrateStartReq implements Serializable {
      * 注意：晚于数据实际一致点的 SCN 会永久丢失区间 DML，由操作者自行把握。
      */
     private Long startScn;
+
+    /** 用户是否已明确确认全量覆盖已有目标数据。 */
+    private Boolean allowNonEmptyTargets;
 }

@@ -83,10 +83,11 @@ export function getColumns(params) {
 }
 
 // 启动全量迁移
-export function startRun(taskId) {
+export function startRun(taskId, options) {
   return request({
     url: '/api/migrate/run/' + taskId,
-    method: 'post'
+    method: 'post',
+    data: options || undefined
   })
 }
 
@@ -99,11 +100,11 @@ export function resumeIncr(taskId) {
 }
 
 // 重跑指定表（生成新 run，只跑选中表）
-export function retryRun(taskId, tables) {
+export function retryRun(taskId, tables, options) {
   return request({
     url: '/api/migrate/run/' + taskId + '/retry',
     method: 'post',
-    data: { tables }
+    data: Object.assign({ tables }, options || {})
   })
 }
 
@@ -150,7 +151,14 @@ export function tableResults(params) {
 }
 
 // 全量启动前检查：目标端各映射表是否为空（供二次确认提示）
-export function targetRowCounts(taskId) {
+export function targetRowCounts(taskId, sourceTables) {
+  if (Array.isArray(sourceTables)) {
+    return request({
+      url: '/api/migrate/task/' + taskId + '/target-rowcounts',
+      method: 'post',
+      data: sourceTables
+    })
+  }
   return request({
     url: '/api/migrate/task/' + taskId + '/target-rowcounts',
     method: 'get'

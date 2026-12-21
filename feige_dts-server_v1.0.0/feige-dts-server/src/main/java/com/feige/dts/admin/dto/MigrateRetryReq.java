@@ -21,4 +21,7 @@ public class MigrateRetryReq implements Serializable {
      * truncate 按任务配置执行，且只作用于本次重跑的表。
      */
     private List<String> tables = new ArrayList<>();
+
+    /** 重跑前是否已明确确认覆盖选中目标表已有数据。 */
+    private Boolean allowNonEmptyTargets;
 }

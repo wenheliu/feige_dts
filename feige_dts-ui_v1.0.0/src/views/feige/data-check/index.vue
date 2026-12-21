@@ -240,7 +240,9 @@
           <el-form-item label="排除表">
             <el-select
               v-model="taskForm.checkConfig.excludeTables"
-              multiple filterable clearable
+              multiple
+              filterable
+              clearable
               style="width: 100%"
               placeholder="选择要排除的表"
             >
@@ -388,7 +390,7 @@
             <el-option label="错误" value="ERROR" />
             <el-option label="跳过" value="SKIP" />
           </el-select>
-          <el-button v-if="lastRepairBatchId" size="mini" type="warning" plain @click="showRepairProgress">修复进度</el-button>
+          <el-button v-if="lastRepairBatchId && String(lastRepairRunId) === String(resultRun.id)" size="mini" type="warning" plain @click="showRepairProgress">修复进度</el-button>
         </div>
         <el-table v-loading="resultLoading" :data="tableResultList" border fit size="mini">
           <el-table-column label="源表" prop="srcTable" min-width="200" show-overflow-tooltip />
@@ -455,8 +457,11 @@
             <template slot-scope="{row}">
               <el-button v-if="row.diffSample" type="text" size="mini" @click="showDiff(row)">明细</el-button>
               <el-button
-                v-if="row.contentStatus === 'DIFF' && resultRun.status !== 'RUNNING'"
-                type="text" size="mini" style="color:#E6A23C" :disabled="repairing"
+                v-if="canRepairRow(row) && resultRun.status === 'SUCCESS'"
+                type="text"
+                size="mini"
+                style="color:#E6A23C"
+                :disabled="repairing || resultLoading"
                 @click="repairOneTable(row)"
               >修复</el-button>
             </template>
@@ -488,20 +493,49 @@
       <div class="tip-text" style="margin-top: 8px">该表共不一致 {{ diffStat.diffRows }} 行、目标端缺失 {{ diffStat.missingRows }} 行；下方仅展示差异样本明细（上限 100 条）</div>
     </el-dialog>
 
+    <!-- ==================== 手动修复 ==================== -->
+    <el-dialog
+      title="确认手动修复"
+      :visible.sync="manualRepair.visible"
+      width="540px"
+      :close-on-click-modal="false"
+      :close-on-press-escape="!repairing"
+      :show-close="!repairing"
+    >
+      <div style="word-break: break-all">
+        校验 #{{ manualRepair.runId }}：源表「{{ manualRepair.srcTable }}」→ 目标表「{{ manualRepair.tgtTable }}」
+      </div>
+      <p>
+        本次校验发现：内容差异 {{ manualRepair.diffRows == null ? '未知' : manualRepair.diffRows }} 行，
+        目标端缺失 {{ manualRepair.missingRows == null ? '未知' : manualRepair.missingRows }} 行，
+        多余 {{ manualRepair.extraRows == null ? '未知' : manualRepair.extraRows }} 行。
+      </p>
+      <p>将以源表为准补齐和更新目标表，实际影响行数以修复时的数据为准。</p>
+      <el-checkbox v-model="manualRepair.deleteExtra" :disabled="repairing">
+        <span style="color:#F56C6C">同时删除目标端多余记录（不可撤销，默认关闭）</span>
+      </el-checkbox>
+      <div slot="footer">
+        <el-button size="small" :disabled="repairing" @click="manualRepair.visible = false">取消</el-button>
+        <el-button size="small" type="primary" :loading="repairing" @click="submitRepair">确认修复</el-button>
+      </div>
+    </el-dialog>
+
     <!-- ==================== 修复进度 ==================== -->
     <el-dialog :title="'修复进度 #' + (repairBatchId || '')" :visible.sync="repairDialog" width="820px" top="8vh" @close="stopRepairPoll">
       <el-alert type="info" :closable="false" style="margin-bottom: 12px">
         补充 {{ repairSummary.insertRows || 0 }} 行 · 修正 {{ repairSummary.updateRows || 0 }} 行 ·
-        删除 {{ repairSummary.deleteRows || 0 }} 行 · 执行中 {{ repairSummary.running || 0 }} 张
-        <span style="margin-left: 12px">每 2 秒自动刷新</span>
+        删除 {{ repairSummary.deleteRows || 0 }} 行
+        <span v-if="repairActive" style="margin-left: 12px">批次执行中，每 2 秒自动刷新</span>
+        <span v-else-if="repairSummary.active === false || repairList.length" style="margin-left: 12px">批次已结束</span>
       </el-alert>
-      <el-table :data="repairList" border fit size="mini" max-height="420">
-        <el-table-column label="源表" prop="srcTable" min-width="180" show-overflow-tooltip />
+      <el-table :data="repairList" border fit size="mini" max-height="420" :empty-text="repairEmptyText">
+        <el-table-column label="源表" prop="srcTable" min-width="140" show-overflow-tooltip />
+        <el-table-column label="目标表" prop="tgtTable" min-width="140" show-overflow-tooltip />
         <el-table-column label="状态" width="110" align="center">
           <template slot-scope="{row}">
             <el-tag v-if="row.status === 'RUNNING' || row.status === 'PENDING'" type="primary" size="mini">执行中</el-tag>
             <el-tag v-else-if="row.status === 'SUCCESS'" :type="row.recheckStatus === 'MATCH' ? 'success' : 'warning'" size="mini">
-              {{ row.recheckStatus === 'MATCH' ? '✅ 已一致' : '复检仍差异' }}
+              {{ row.recheckStatus === 'MATCH' ? '已一致' : (row.recheckStatus === 'DIFF' ? '复检仍差异' : '待确认复检结果') }}
             </el-tag>
             <el-tag v-else-if="row.status === 'FAILED'" type="danger" size="mini">失败</el-tag>
             <el-tag v-else-if="row.status === 'CANCELED'" type="info" size="mini">已取消</el-tag>
@@ -511,10 +545,11 @@
         <el-table-column label="进度" min-width="140">
           <template slot-scope="{row}">
             <el-progress
-              :percentage="repairPct(row)" :stroke-width="8"
+              :percentage="repairPct(row)"
+              :stroke-width="8"
               :status="row.status === 'SUCCESS' ? 'success' : (row.status === 'FAILED' ? 'exception' : undefined)"
             />
-            <span class="tip-text">{{ (row.totalRows || 0).toLocaleString() }} / {{ (row.checkedRows || 0).toLocaleString() }} 行</span>
+            <span class="tip-text">已扫描 {{ (row.checkedRows || 0).toLocaleString() }} / {{ row.totalRows == null ? '?' : row.totalRows.toLocaleString() }} 行</span>
           </template>
         </el-table-column>
         <el-table-column label="轮次" prop="roundNo" width="60" align="center" />
@@ -525,7 +560,7 @@
         <el-table-column label="说明" prop="errorMsg" min-width="160" show-overflow-tooltip />
       </el-table>
       <div slot="footer">
-        <el-button v-if="repairSummary.running > 0" type="danger" size="mini" @click="cancelRepairBatch">取消修复</el-button>
+        <el-button v-if="repairActive" type="danger" size="mini" :disabled="repairCancelRequested" @click="cancelRepairBatch">{{ repairCancelRequested ? '正在停止' : '停止修复' }}</el-button>
         <el-button size="mini" @click="repairDialog = false">关闭</el-button>
       </div>
     </el-dialog>
@@ -619,13 +654,17 @@ export default {
       diffTable: '',
       diffStat: { diffRows: 0, missingRows: 0 },
       // 修复
+      manualRepair: { visible: false, deleteExtra: false },
       repairing: false,
       repairDialog: false,
       repairBatchId: null,
       lastRepairBatchId: null,
+      lastRepairRunId: null,
       repairList: [],
       repairSummary: {},
+      repairCancelRequested: false,
       repairPollTimer: null,
+      repairPollVersion: 0,
       repairPollEmptyCount: 0
     }
   },
@@ -638,6 +677,16 @@ export default {
     },
     hasRunningRun() {
       return this.runList.some(r => r.status === 'RUNNING')
+    },
+    repairActive() {
+      const { active, running } = this.repairSummary
+      return typeof active === 'boolean' ? active : running > 0
+    },
+    repairEmptyText() {
+      if (this.repairActive) return '批次执行中，等待修复记录…'
+      if (this.repairSummary.active === false) return '未生成修复记录，请核对校验结果'
+      if (this.repairPollEmptyCount > 15) return '无法确认执行状态，请重新打开修复进度'
+      return '正在获取修复进度…'
     },
     runProgressPercent() {
       if (!this.resultRun || !this.resultRun.totalTables) return 0
@@ -895,6 +944,8 @@ export default {
     // ============ 结果查看 ============
     viewResult(row) {
       this.resultRun = Object.assign({}, row)
+      this.tableResultList = []
+      this.tableResultTotal = 0
       this.resultQuery = { pageNum: 1, pageSize: 20, contentStatus: '' }
       this.resultDialog = true
       this.loadTableResults()
@@ -906,7 +957,7 @@ export default {
         this.resultPollTimer = setInterval(() => {
           checkApi.runProgress(this.resultRun.id).then(response => {
             const run = response
-            if (run) {
+            if (run && this.resultDialog && String(run.id) === String(this.resultRun.id)) {
               this.resultRun = run
               // RUNNING 期间同步刷新表级明细（状态/已完成对比行数动态变化）
               this.loadTableResults()
@@ -935,10 +986,13 @@ export default {
         params.status = this.resultQuery.contentStatus
       }
       checkApi.tableResults(params).then(response => {
+        if (String(params.runId) !== String(this.resultRun.id)) return
         const data = response || {}
         this.tableResultList = data.records || []
         this.tableResultTotal = data.total || 0
-      }).finally(() => { this.resultLoading = false })
+      }).finally(() => {
+        if (String(params.runId) === String(this.resultRun.id)) this.resultLoading = false
+      })
     },
     filterByContentStatus() {
       this.resultQuery.pageNum = 1
@@ -965,25 +1019,61 @@ export default {
       })
     },
     // ============ 差异修复 ============
+    canRepairRow(row) {
+      return row.status === 'DONE' && (row.contentStatus === 'DIFF' || row.contentStatus === 'DIFF_OVERFLOW' ||
+        (row.contentStatus === 'MATCH' && row.rowCountMatch === false))
+    },
     repairOneTable(row) {
-      if (!this.resultRun || !this.resultRun.taskId) {
-        this.$message.warning('缺少任务信息，无法修复')
+      if (this.repairing) return
+      const run = this.resultRun || {}
+      const { runId, srcTable, tgtTable, diffRows, missingRows, extraRows } = row || {}
+      if (!run.taskId || !run.id || !runId || String(runId) !== String(run.id) ||
+        typeof srcTable !== 'string' || !srcTable.trim() || typeof tgtTable !== 'string' || !tgtTable.trim()) {
+        this.$message.warning('校验执行 ID 或表映射缺失、与当前结果不符，请重新校验后再修复')
         return
       }
-      this.$confirm(
-        `将以源端数据为准修复表「${row.srcTable}」的差异行（UPSERT 幂等）。是否继续？`,
-        '差异修复', { type: 'warning' }
-      ).then(() => {
-        this.repairing = true
-        checkApi.startRepair(this.resultRun.taskId, { tables: [row.srcTable] }).then(response => {
-          this.repairBatchId = response
-          this.lastRepairBatchId = response
-          this.repairPollEmptyCount = 0
-          this.repairDialog = true
-          this.loadRepairProgress()
-          this.$message.success('修复已启动')
-        }).finally(() => { this.repairing = false })
-      }).catch(() => {})
+      // 只使用所选校验行的原始映射，不从任务配置推断目标表或继承删除选项。
+      this.manualRepair = {
+        visible: true, taskId: run.taskId, runId, srcTable, tgtTable,
+        diffRows, missingRows, extraRows, deleteExtra: false
+      }
+    },
+    async submitRepair() {
+      const repair = this.manualRepair
+      if (!repair.visible || this.repairing) return
+      const { taskId, runId, srcTable, tgtTable } = repair
+      const deleteExtra = repair.deleteExtra === true
+      this.repairing = true
+      try {
+        if (deleteExtra) {
+          try {
+            await this.$confirm(
+              `校验 #${runId}：将从目标表「${tgtTable}」删除源表「${srcTable}」中不存在的记录。此操作不可撤销，确认删除并修复？`,
+              '二次确认：删除目标端多余记录',
+              { type: 'warning', confirmButtonText: '确认删除并修复', cancelButtonText: '取消', closeOnClickModal: false }
+            )
+          } catch (e) {
+            return
+          }
+        }
+        const run = this.resultRun || {}
+        if (!repair.visible || !this.resultDialog || run.taskId !== taskId || String(run.id) !== String(runId)) {
+          this.$message.warning('当前校验结果已变更，请重新校验后再修复')
+          return
+        }
+        const batchId = await checkApi.startRepair(taskId, {
+          tables: [srcTable], runId, deleteExtra, confirmDeleteExtra: deleteExtra
+        })
+        repair.visible = false
+        this.lastRepairBatchId = batchId
+        this.lastRepairRunId = runId
+        this.repairCancelRequested = false
+        this.showRepairProgress()
+        this.$message.success('修复已启动')
+      } finally {
+        repair.deleteExtra = false
+        this.repairing = false
+      }
     },
     /** 修复进度百分比（已扫描/总行数） */
     repairPct(row) {
@@ -993,49 +1083,57 @@ export default {
     /** 回看最近一次修复进度 */
     showRepairProgress() {
       if (!this.lastRepairBatchId) return
+      this.stopRepairPoll()
       this.repairBatchId = this.lastRepairBatchId
+      this.repairSummary = {}
+      this.repairList = []
       this.repairPollEmptyCount = 0
       this.repairDialog = true
       this.loadRepairProgress()
     },
     loadRepairProgress() {
-      if (!this.repairBatchId) return
-      checkApi.repairProgress(this.repairBatchId).then(response => {
+      if (!this.repairDialog || !this.repairBatchId) return
+      const version = this.repairPollVersion
+      return checkApi.repairProgress(this.repairBatchId).then(response => {
+        if (!this.repairDialog || version !== this.repairPollVersion) return
         const data = response || {}
         this.repairList = data.records || []
         this.repairSummary = data
-        const running = data.running || 0
-        const total = data.total || 0
-        if (total === 0) {
-          // 批次记录尚未落库（修复线程建连接/查主键的短暂延迟）：累计空次数，超时才停止轮询
-          if (++this.repairPollEmptyCount <= 15 && this.repairDialog) {
-            this.scheduleRepairPoll()
-          }
-          return
-        }
-        this.repairPollEmptyCount = 0
-        if (running > 0 && this.repairDialog) {
+        if (this.repairActive) {
+          // 等待首条修复记录或复检期间，running 可能为 0，仍应允许停止。
+          this.repairPollEmptyCount = 0
           this.scheduleRepairPoll()
-        } else if (running === 0) {
+        } else if (data.active == null && !this.repairList.length) {
+          // 兼容旧接口：没有批次状态且记录为空时，不推断成功。
+          if (++this.repairPollEmptyCount <= 15) this.scheduleRepairPoll()
+        } else {
           this.stopRepairPoll()
-          // 修复完成后刷新校验结果（复检结果已回写）
-          if (this.resultDialog) this.loadTableResults()
+          if (this.resultDialog && String(this.resultRun.id) === String(this.lastRepairRunId)) this.loadTableResults()
         }
+      }).catch(() => {
+        if (this.repairDialog && version === this.repairPollVersion) this.scheduleRepairPoll()
       })
     },
     scheduleRepairPoll() {
       if (this.repairPollTimer) return
-      this.repairPollTimer = setInterval(() => this.loadRepairProgress(), 2000)
+      this.repairPollTimer = setTimeout(() => {
+        this.repairPollTimer = null
+        this.loadRepairProgress()
+      }, 2000)
     },
     stopRepairPoll() {
-      if (this.repairPollTimer) {
-        clearInterval(this.repairPollTimer)
-        this.repairPollTimer = null
-      }
+      this.repairPollVersion++
+      clearTimeout(this.repairPollTimer)
+      this.repairPollTimer = null
     },
     cancelRepairBatch() {
-      checkApi.cancelRepair(this.repairBatchId).then(() => {
-        this.$message.success('已发出取消请求')
+      if (!this.repairActive || this.repairCancelRequested) return
+      const batchId = this.repairBatchId
+      this.repairCancelRequested = true
+      return checkApi.cancelRepair(batchId).then(() => {
+        this.$message.success('已发出停止请求，请等待批次结束')
+      }).catch(() => {
+        if (this.repairBatchId === batchId) this.repairCancelRequested = false
       })
     },
     // ============ 联动 ============

@@ -135,6 +135,30 @@ public class DataCheckEngine {
         public List<String> onlyInSrc = new ArrayList<>();
         public List<String> onlyInTgt = new ArrayList<>();
         public String reportPath;
+
+        /** 表级任务异常（取消不计入失败；DIFF 不计入失败） */
+        public List<String> errors = new ArrayList<>();
+
+        /** 收敛引擎终态：取消优先，表 ERROR 才是 FAILED，DIFF 不影响终态。 */
+        public void finalizeStatus(boolean cancelled) {
+            if (cancelled) {
+                status = "CANCELED";
+                return;
+            }
+            if (!errors.isEmpty()) {
+                status = "FAILED";
+                error = String.join("; ", errors);
+                return;
+            }
+            for (TableCheckResult result : results) {
+                if (TableCheckResult.STATUS_ERROR.equals(result.getStatus())) {
+                    status = "FAILED";
+                    error = result.getError();
+                    return;
+                }
+            }
+            status = "SUCCESS";
+        }
     }
 
     public DataCheckEngine(JobDatasource srcDs, JobDatasource tgtDs,
@@ -172,10 +196,13 @@ public class DataCheckEngine {
         RunOutcome outcome = new RunOutcome();
         ExecutorService executor = null;
         try {
+            checkCancelled();
             // 1. 两端表清单
             Set<String> excludeUpper = upper(cfg.getExcludeTables());
             List<String> srcTables = listSrcTables(excludeUpper);
+            checkCancelled();
             List<String> tgtTables = listTgtTables(excludeUpper);
+            checkCancelled();
             outcome.srcTableCount = srcTables.size();
             outcome.tgtTableCount = tgtTables.size();
 
@@ -282,7 +309,7 @@ public class DataCheckEngine {
                 List<PlannedTable> planned = new ArrayList<>(modeMap.size());
                 for (java.util.Map.Entry<String, String> e : modeMap.entrySet()) {
                     planned.add(new PlannedTable(srcNameMap.get(e.getKey()),
-                            tgtNameMap.get(e.getKey()), e.getValue()));
+                            pairTgtName.get(e.getKey()), e.getValue()));
                 }
                 sink.onTablesPlanned(planned);
             } catch (Exception ex) {
@@ -297,23 +324,31 @@ public class DataCheckEngine {
 
             List<Future<TableCheckResult>> futures = new ArrayList<>();
             for (java.util.Map.Entry<String, String> e : modeMap.entrySet()) {
+                if (handle.isCancelled()) {
+                    break;
+                }
                 final String tableUpper = e.getKey();
                 final String mode = e.getValue();
                 futures.add(executor.submit(() -> {
-                    permits.acquire();
+                    boolean acquired = false;
                     final String srcName = srcNameMap.get(tableUpper);
                     final String tgtName = pairTgtName.get(tableUpper);
+                    ConnLease lease = null;
                     try {
-                        sink.onTableStart(srcName, tgtName);
-                    } catch (Exception ex) {
-                        logger.warn("[DataCheck] onTableStart 回调失败 {}: {}", srcName, ex.getMessage());
-                    }
-                    ConnLease lease = pool.poll();
-                    if (lease == null) {
-                        lease = openLease();
-                    }
-                    TableCheckResult result;
-                    try {
+                        permits.acquire();
+                        acquired = true;
+                        if (handle.isCancelled()) {
+                            throw new CheckCancelledException();
+                        }
+                        try {
+                            sink.onTableStart(srcName, tgtName);
+                        } catch (Exception ex) {
+                            logger.warn("[DataCheck] onTableStart 回调失败 {}: {}", srcName, ex.getMessage());
+                        }
+                        lease = pool.poll();
+                        if (lease == null) {
+                            lease = openLease();
+                        }
                         TableChecker checker = new TableChecker(srcIsOracle, srcSchema, tgtSchema,
                                 CheckConfig.effective(cfg, tableConfigs, srcName),
                                 () -> {
@@ -340,47 +375,102 @@ public class DataCheckEngine {
                                         }
                                     }
                                 }, srcDs, tgtDs, columnsOf(srcName));
-                        result = checker.check(lease.src.get(), lease.tgt.get(),
-                                srcNameMap.get(tableUpper), pairTgtName.get(tableUpper), mode);
+                        TableCheckResult result = checker.check(lease.src.get(), lease.tgt.get(),
+                                srcName, tgtName, mode);
+                        // 取消在最后一批查询后到达时，不再把结果写入 sink。
+                        if (handle.isCancelled()) {
+                            throw new CheckCancelledException();
+                        }
                         if (lease.healthy()) {
                             pool.offer(lease);
-                        } else {
+                            lease = null;
+                        }
+                        synchronized (outcome) {
+                            outcome.results.add(result);
+                        }
+                        try {
+                            sink.onTableResult(result);
+                        } catch (Exception callbackError) {
+                            result.setStatus(TableCheckResult.STATUS_ERROR);
+                            result.setError(srcName + " 保存结果失败：" + callbackError.getMessage());
+                            logger.warn("[DataCheck] onTableResult 回调失败 {}: {}", srcName, callbackError.getMessage());
+                        }
+                        try {
+                            sink.onProgress(outcome.results.size(), outcome.totalTables);
+                        } catch (Exception callbackError) {
+                            logger.warn("[DataCheck] onProgress 回调失败 {}: {}", srcName, callbackError.getMessage());
+                        }
+                        return result;
+                    } catch (CheckCancelledException cancelled) {
+                        throw cancelled;
+                    } catch (Throwable t) {
+                        if (handle.isCancelled()) {
+                            throw new CheckCancelledException();
+                        }
+                        String message = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+                        TableCheckResult failed = new TableCheckResult();
+                        failed.setSrcTable(srcName);
+                        failed.setTgtTable(tgtName);
+                        failed.setCheckMode(mode);
+                        failed.setStatus(TableCheckResult.STATUS_ERROR);
+                        failed.setError(message);
+                        synchronized (outcome) {
+                            outcome.results.add(failed);
+                            outcome.errors.add(srcName + " -> " + tgtName + ": " + message);
+                        }
+                        try {
+                            sink.onTableResult(failed);
+                            sink.onProgress(outcome.results.size(), outcome.totalTables);
+                        } catch (Exception callbackError) {
+                            logger.warn("[DataCheck] 表异常结果回调失败 {}: {}", srcName, callbackError.getMessage());
+                        }
+                        logger.error("[DataCheck] 表对比任务异常 {} -> {}: {}", srcName, tgtName, message, t);
+                        return failed;
+                    } finally {
+                        if (lease != null) {
                             lease.close();
                         }
-                    } catch (Throwable t) {
-                        lease.close();
-                        throw t;
-                    } finally {
-                        permits.release();
+                        if (acquired) {
+                            permits.release();
+                        }
                     }
-                    synchronized (outcome) {
-                        outcome.results.add(result);
-                    }
-                    sink.onTableResult(result);
-                    sink.onProgress(outcome.results.size(), outcome.totalTables);
-                    return result;
                 }));
             }
 
             // 5. 等待全部完成
+            boolean interrupted = false;
             for (Future<TableCheckResult> f : futures) {
-                try {
-                    f.get();
-                } catch (ExecutionException e) {
-                    if (e.getCause() instanceof CheckCancelledException) {
-                        outcome.status = "CANCELED";
-                    } else {
-                        logger.error("[DataCheck] 表对比异常: {}", e.getCause().getMessage());
+                while (true) {
+                    try {
+                        f.get();
+                        break;
+                    } catch (ExecutionException futureError) {
+                        Throwable cause = futureError.getCause();
+                        if (cause instanceof CheckCancelledException) {
+                            handle.cancel();
+                        } else {
+                            synchronized (outcome) {
+                                outcome.errors.add("表任务: " + cause);
+                            }
+                            logger.error("[DataCheck] 表对比异常", cause);
+                        }
+                        break;
+                    } catch (InterruptedException ex) {
+                        interrupted = true;
+                        handle.cancel();
                     }
-                } catch (InterruptedException e) {
-                    outcome.status = "CANCELED";
                 }
             }
-            // 取消时统一状态（只触发一次）
-            if (handle.isCancelled()) {
-                outcome.status = "CANCELED";
+            if (interrupted) {
+                Thread.currentThread().interrupt();
             }
+            // 取消优先；非取消的表级异常必须让本次执行失败。DIFF/DIFF_OVERFLOW 不属于引擎失败。
+            outcome.finalizeStatus(handle.isCancelled());
             drainPool(pool);
+            return outcome;
+        } catch (CheckCancelledException cancelled) {
+            outcome.status = "CANCELED";
+            outcome.error = cancelled.getMessage();
             return outcome;
         } catch (Exception e) {
             outcome.status = "FAILED";
@@ -389,13 +479,37 @@ public class DataCheckEngine {
             return outcome;
         } finally {
             if (executor != null) {
-                executor.shutdownNow();
+                executor.shutdown();
+                try {
+                    if (!executor.awaitTermination(30, java.util.concurrent.TimeUnit.SECONDS)) {
+                        executor.shutdownNow();
+                    }
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    executor.shutdownNow();
+                }
             }
         }
     }
 
+    private void checkCancelled() {
+        if (handle != null && handle.isCancelled()) {
+            throw new CheckCancelledException();
+        }
+    }
+
     private ConnLease openLease() throws SQLException {
-        return new ConnLease(JdbcSession.open(srcDs), JdbcSession.open(tgtDs));
+        JdbcSession src = null;
+        try {
+            src = JdbcSession.open(srcDs);
+            JdbcSession tgt = JdbcSession.open(tgtDs);
+            return new ConnLease(src, tgt);
+        } catch (SQLException e) {
+            if (src != null) {
+                src.close();
+            }
+            throw e;
+        }
     }
 
     private void drainPool(ConcurrentLinkedQueue<ConnLease> pool) {
