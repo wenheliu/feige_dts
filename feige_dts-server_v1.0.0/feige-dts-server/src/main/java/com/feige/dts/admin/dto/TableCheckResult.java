@@ -71,6 +71,16 @@ public class TableCheckResult implements Serializable {
     private boolean inlineRepairFailed;
 
     /**
+     * 全量模式行内容比对完整执行且 inline 修复全程有效（true = inline 已处理完增改）
+     */
+    private boolean inlineScanDone;
+
+    /**
+     * EXTRA 反向扫描是否完整执行（false = 未扫描或中途失败，修复闭环需兜底）
+     */
+    private boolean extraScanDone;
+
+    /**
      * 修复闭环：对齐删除目标端增多行数（修复成功后回写）
      */
     private int repairedDelete;
@@ -115,7 +125,7 @@ public class TableCheckResult implements Serializable {
         private static final long serialVersionUID = 1L;
 
         /**
-         * missing 缺失行 / value_diff 列值差异 / hash_diff 行hash不一致 / row_count_diff 行数不一致
+         * missing 缺失行 / value_diff 列值差异 / hash_diff 行hash不一致 / row_count_diff 行数不一致 / extra 目标端多余
          */
         private String type;
 
@@ -158,6 +168,14 @@ public class TableCheckResult implements Serializable {
         public static DiffItem rowCountDiff(String detail) {
             DiffItem d = new DiffItem();
             d.type = "row_count_diff";
+            d.detail = detail;
+            return d;
+        }
+
+        public static DiffItem extra(String pk, String detail) {
+            DiffItem d = new DiffItem();
+            d.type = "extra";
+            d.pk = pk;
             d.detail = detail;
             return d;
         }

@@ -490,7 +490,7 @@
         <el-table-column label="源值" prop="srcValue" min-width="160" show-overflow-tooltip />
         <el-table-column label="目标值" prop="tgtValue" min-width="160" show-overflow-tooltip />
       </el-table>
-      <div class="tip-text" style="margin-top: 8px">该表共不一致 {{ diffStat.diffRows }} 行、目标端缺失 {{ diffStat.missingRows }} 行；下方仅展示差异样本明细（上限 100 条）</div>
+      <div class="tip-text" style="margin-top: 8px">该表共不一致 {{ diffStat.diffRows }} 行、目标端缺失 {{ diffStat.missingRows }} 行、目标端多余 {{ diffStat.extraRows }} 行；下方仅展示差异样本明细（上限 100 条，含已边查边修的数据）</div>
     </el-dialog>
 
     <!-- ==================== 手动修复 ==================== -->
@@ -1005,7 +1005,7 @@ export default {
         this.diffRows = []
       }
       this.diffTable = row.srcTable
-      this.diffStat = { diffRows: row.diffRows || 0, missingRows: row.missingRows || 0 }
+      this.diffStat = { diffRows: row.diffRows || 0, missingRows: row.missingRows || 0, extraRows: row.extraRows || 0 }
       this.diffDialog = true
     },
     downloadReport(row) {
@@ -1282,6 +1282,7 @@ export default {
       if (type === 'value_diff') return '列值差异'
       if (type === 'hash_diff') return '行hash差异'
       if (type === 'row_count_diff') return '行数不一致'
+      if (type === 'extra') return '目标端多余'
       return type
     }
   }

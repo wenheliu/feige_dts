@@ -71,6 +71,27 @@ public class DataCheckEngineOfflineTest {
     }
 
     @Test
+    public void extraDiffItemCarriesTypePkAndDetail() {
+        TableCheckResult.DiffItem item = TableCheckResult.DiffItem.extra("1001", "目标端多余，源端不存在");
+        assertEquals("extra", item.getType());
+        assertEquals("1001", item.getPk());
+        assertEquals("目标端多余，源端不存在", item.getDetail());
+    }
+
+    @Test
+    public void inlineRepairFlagsDefaultOffAndAreIndependent() {
+        TableCheckResult r = new TableCheckResult();
+        assertEquals(false, r.isInlineRepairFailed());
+        assertEquals(false, r.isExtraScanDone());
+        assertEquals(false, r.isInlineScanDone());
+        r.setExtraScanDone(true);
+        assertEquals(true, r.isExtraScanDone());
+        assertEquals(false, r.isInlineRepairFailed());
+        r.setRepairedDelete(7);
+        assertEquals(7, r.getRepairedDelete());
+    }
+
+    @Test
     public void canceledHandleIsObservableWithoutDatabase() {
         DataCheckEngine.RunHandle handle = new DataCheckEngine.RunHandle();
         assertTrue(!handle.isCancelled());

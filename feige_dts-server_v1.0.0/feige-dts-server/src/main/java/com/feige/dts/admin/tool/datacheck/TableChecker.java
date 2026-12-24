@@ -61,6 +61,12 @@ public class TableChecker {
      */
     private CheckSupport.UpsertPlan inlinePlan;
     private volatile boolean inlineRepair;
+    /** 本次是否具备 inline 修复条件（全量 + 自动修复 + 有主键） */
+    private boolean inlineRepairExpected;
+
+    /** 表内分片写目标端互斥锁：读/比对并行，仅写入串行，避免多连接并发写同一目标表 */
+    private final java.util.concurrent.locks.ReentrantLock writeLock =
+            new java.util.concurrent.locks.ReentrantLock();
 
     /** 差异明细收集计数（跨分片共享；超过 diffSampleLimit 后仅计数不收集明细） */
     private final AtomicInteger diffSampleCounter = new AtomicInteger();
@@ -113,8 +119,8 @@ public class TableChecker {
         r.setCheckMode(mode);
         try {
             doCheck(srcConn, tgtConn, srcTable, tgtTable, mode, r);
-            // inline 修复：启用过且中途被停用（后续批失败）→ 标记失败，修复闭环需兜底重扫
-            r.setInlineRepairFailed(inlinePlan != null && !inlineRepair);
+            // inline 修复：具备条件但中途失败（计划构建失败/写入失败）→ 标记失败，修复闭环需兜底重扫
+            r.setInlineRepairFailed(inlineRepairExpected && !inlineRepair);
         } catch (CheckCancelledException e) {
             throw e;
         } catch (DiffOverflowException e) {
@@ -172,7 +178,8 @@ public class TableChecker {
         // 1.5 inline 修复计划：全量 + 自动修复 → 比对时直接 UPSERT 差异行
         inlineRepair = false;
         inlinePlan = null;
-        if (cfg.isAutoRepair() && TableCheckResult.MODE_FULL.equals(mode) && r.getPkColumns() != null) {
+        inlineRepairExpected = cfg.isAutoRepair() && TableCheckResult.MODE_FULL.equals(mode) && r.getPkColumns() != null;
+        if (inlineRepairExpected) {
             try {
                 inlinePlan = CheckSupport.buildUpsertPlan(srcConn, tgtConn, srcIsOracle,
                         srcSchema, srcTable, tgtDatabase, tgtTable, r.getPkColumns(), tgtPkColumns, colMap);
@@ -205,6 +212,16 @@ public class TableChecker {
                 r.getDiffs().add(TableCheckResult.DiffItem.rowCountDiff(delta > 0
                         ? "源端 " + r.getSrcRows() + " 行、目标端为空表 → 目标端缺失 " + delta + " 行"
                         : "目标端 " + r.getTgtRows() + " 行、源端为空表 → 目标端多出 " + (-delta) + " 行（源端缺失）"));
+                // 目标端非空、源端为空：全量模式补一次 EXTRA 扫描，展示（并可按开关删除）多余行
+                if (delta < 0 && TableCheckResult.MODE_FULL.equals(mode) && cfg.isDetectExtra()
+                        && r.getPkColumns() != null) {
+                    checkExtraStreaming(srcConn, tgtConn, srcTable, tgtTable, r.getPkColumns(), r);
+                }
+                if (TableCheckResult.MODE_FULL.equals(mode)) {
+                    // 源端为空（目标端多余）：无需 inline 增改，视为 inline 扫描完成；
+                    // 目标端为空（源端有数据）：本次提前返回未做 inline 增补，需修复闭环兜底
+                    r.setInlineScanDone(delta < 0 && (!inlineRepairExpected || inlineRepair));
+                }
             }
             return;
         }
@@ -232,6 +249,8 @@ public class TableChecker {
             if (!checkFullSharded(srcConn, srcTable, tgtTable, pkColumns, r)) {
                 checkFullStreaming(srcConn, tgtConn, srcTable, tgtTable, pkColumns, r);
             }
+            // inline 增改扫描完成（未启用 inline 也视为完成，短路还需有计数等条件）
+            r.setInlineScanDone(!inlineRepairExpected || inlineRepair);
         } else {
             resolved = checkSampled(srcConn, tgtConn, srcTable, tgtTable, pkColumns, r);
         }
@@ -240,8 +259,13 @@ public class TableChecker {
         }
 
         // 6.5 EXTRA 检测：目标端行数偏多时反向扫描目标主键，定位目标端增多行（目标有、源端无）
-        if (cfg.isDetectExtra() && cfg.isCheckRowCount()
-                && (r.getMissingRows() > 0 || r.getTgtRows() > r.getSrcRows())) {
+        // 抽样模式不做 EXTRA 扫描（只对比部分主键，反向全表扫描等于放弃抽样语义）。
+        // 开启删除多余行时必须扫描，避免因行数对比未开启或条件不满足导致漏删。
+        boolean needExtra = TableCheckResult.MODE_FULL.equals(mode)
+                && cfg.isDetectExtra()
+                && (cfg.isRepairDeleteExtra()
+                || (cfg.isCheckRowCount() && (r.getMissingRows() > 0 || r.getTgtRows() > r.getSrcRows())));
+        if (needExtra) {
             checkExtraStreaming(srcConn, tgtConn, srcTable, tgtTable, pkColumns, r);
         }
 
@@ -651,6 +675,7 @@ public class TableChecker {
         int missing;
         int repairedInsert;
         int repairedUpdate;
+        int repairedDelete;
         final List<TableCheckResult.DiffPk> diffPks = new ArrayList<>();
         final List<TableCheckResult.DiffItem> diffs = new ArrayList<>();
     }
@@ -717,11 +742,18 @@ public class TableChecker {
                 try {
                     // 取消后不得再开始一批 inline 写入；后续闭环会兜底复检。
                     checkCancelled();
-                    int[] counts = CheckSupport.execUpsert(tgtConn, inlinePlan.upsertSql, toUpsert,
-                            inlinePlan.writeCols, inlinePlan.sourceCols);
-                    checkCancelled();
+                    writeLock.lock();
+                    int[] counts;
+                    try {
+                        counts = CheckSupport.execUpsert(tgtConn, inlinePlan.upsertSql, toUpsert,
+                                inlinePlan.writeCols, inlinePlan.sourceCols);
+                    } finally {
+                        writeLock.unlock();
+                    }
+                    // 先回填已实际写入的计数，再检查取消，避免数据已改但“已修复”未记上
                     bs.repairedInsert = counts[0];
                     bs.repairedUpdate = counts[1];
+                    checkCancelled();
                 } catch (SQLException e) {
                     logger.warn("[DataCheck] {} inline 修复失败（后续批停用，由修复闭环兜底）: {}", srcTable, e.getMessage());
                     inlineRepair = false;
@@ -746,6 +778,7 @@ public class TableChecker {
             r.setMissingRows(r.getMissingRows() + bs.missing);
             r.setRepairedInsert(r.getRepairedInsert() + bs.repairedInsert);
             r.setRepairedUpdate(r.getRepairedUpdate() + bs.repairedUpdate);
+            r.setRepairedDelete(r.getRepairedDelete() + bs.repairedDelete);
             if (!bs.diffPks.isEmpty()) {
                 r.getDiffPkList().addAll(bs.diffPks);
             }
@@ -1110,6 +1143,8 @@ public class TableChecker {
     /**
      * 反向扫描目标端（固定 MySQL）主键，逐批 IN 查源端，源端不存在的即为目标端增多行。
      * keyset 逐批推进 + 差异阈值检查，内存只驻留当前批。
+     * 开启 inline 修复且 repairDeleteExtra=true 时，批内直接 DELETE 多余行并累计 repairedDelete；
+     * 未开启删除时只检测并记录明细，不执行任何删除。
      */
     private void checkExtraStreaming(Connection srcConn, Connection tgtConn,
                                      String srcTable, String tgtTable,
@@ -1119,11 +1154,12 @@ public class TableChecker {
         int stall = 0;
         String tgtPkRef = tgtRef(tgtTable);
         String srcRef = srcRef(srcTable);
+        List<String> scanPk = tgtPkColumns.isEmpty() ? pkColumns : tgtPkColumns;
         while (true) {
             checkCancelled();
             List<List<Object>> pkBatch =
                     CheckSupport.fetchNextPkBatch(tgtConn, tgtPkRef,
-                            tgtPkColumns.isEmpty() ? pkColumns : tgtPkColumns, cursor, batch, false);
+                            scanPk, cursor, batch, false);
             if (pkBatch.isEmpty()) {
                 break;
             }
@@ -1140,18 +1176,48 @@ public class TableChecker {
 
             Map<String, Map<String, Object>> srcRows =
                     fetchRowsByPk(srcConn, srcRef, pkColumns, pkBatch, srcIsOracle, true);
+            List<List<Object>> toDelete = new ArrayList<>();
             try {
                 for (List<Object> pkVals : pkBatch) {
                     if (!srcRows.containsKey(pkKeyOf(pkVals))) {
                         r.setExtraRows(r.getExtraRows() + 1);
                         r.getDiffPkList().add(newPkDiff(pkVals, TableCheckResult.DiffPk.TYPE_TGT_EXTRA));
+                        if (sampleNotFull()) {
+                            r.getDiffs().add(TableCheckResult.DiffItem.extra(pkDisplay(pkVals),
+                                    "目标端多余，源端不存在"));
+                            diffSampleCounter.incrementAndGet();
+                        }
+                        toDelete.add(pkVals);
                         checkDiffLimit(r);
                     }
                 }
             } finally {
                 srcRows.clear();
             }
+            // inline 删除：仅当开启自动修复且显式开启删除多余行时执行
+            if (inlineRepair && cfg.isRepairDeleteExtra() && !toDelete.isEmpty()) {
+                try {
+                    checkCancelled();
+                    String where = CheckSupport.buildInWhere(scanPk, toDelete, false);
+                    writeLock.lock();
+                    int deleted;
+                    try (PreparedStatement ps = tgtConn.prepareStatement(
+                            "DELETE FROM " + tgtPkRef + " WHERE " + where)) {
+                        deleted = ps.executeUpdate();
+                    } finally {
+                        writeLock.unlock();
+                    }
+                    // 先回填计数，再检查取消
+                    r.setRepairedDelete(r.getRepairedDelete() + deleted);
+                    checkCancelled();
+                } catch (SQLException e) {
+                    logger.warn("[DataCheck] {} inline 删除失败（后续批停用删除，由修复闭环兜底）: {}",
+                            srcTable, e.getMessage());
+                    inlineRepair = false;
+                }
+            }
             // EXTRA 阶段阈值检查按分片阈值外的累计口径保持一致（missing+diff+extra）
         }
+        r.setExtraScanDone(true);
     }
 }

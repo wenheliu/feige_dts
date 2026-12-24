@@ -204,6 +204,102 @@ public class DataCheckSafetyTest {
         assertEquals("Dest", saved.get(0).getTgtTable());
     }
 
+    @Test public void repairCandidatesCopyInlineCountsAndMode() {
+        DatacheckTableResult row = row();
+        row.setCheckMode(TableCheckResult.MODE_FULL);
+        row.setSrcRows(100L);
+        row.setTgtRows(90L);
+        row.setRepairedInsert(2);
+        row.setRepairedUpdate(3);
+        row.setRepairedDelete(4);
+        TableCheckResult candidate = DataCheckServiceImpl.repairCandidates(
+                Collections.singletonList("SOURCE"), Collections.singletonList(row),
+                DataCheckServiceImpl.parseTableConfigs(mapping)).get(0);
+        assertEquals(TableCheckResult.MODE_FULL, candidate.getCheckMode());
+        assertEquals(2, candidate.getRepairedInsert());
+        assertEquals(3, candidate.getRepairedUpdate());
+        assertEquals(4, candidate.getRepairedDelete());
+        assertEquals(100L, candidate.getSrcRows());
+    }
+
+    @Test public void inlineShortCircuitRequiresCompleteScanAndDeleteCompletion() {
+        CheckConfig cfg = new CheckConfig();
+        cfg.setAutoRepair(true);
+        cfg.setRepairDeleteExtra(false);
+        TableCheckResult c = new TableCheckResult();
+        c.setCheckMode(TableCheckResult.MODE_FULL);
+        c.setInlineScanDone(true);
+        c.setRepairedUpdate(3);
+        assertTrue(DataCheckServiceImpl.inlineShortCircuit(cfg, DatacheckRepair.TRIGGER_AUTO, c));
+        // 未开启删除时 EXTRA 是否扫描完成不影响短路
+        c.setExtraScanDone(false);
+        assertTrue(DataCheckServiceImpl.inlineShortCircuit(cfg, DatacheckRepair.TRIGGER_AUTO, c));
+        // 无 inline 计数（如 inline 计划未建立）不得短路
+        c.setRepairedUpdate(0);
+        assertFalse(DataCheckServiceImpl.inlineShortCircuit(cfg, DatacheckRepair.TRIGGER_AUTO, c));
+        c.setRepairedUpdate(3);
+        // 手动触发、抽样模式、未开自动修复均不短路
+        assertFalse(DataCheckServiceImpl.inlineShortCircuit(cfg, DatacheckRepair.TRIGGER_MANUAL, c));
+        cfg.setAutoRepair(false);
+        assertFalse(DataCheckServiceImpl.inlineShortCircuit(cfg, DatacheckRepair.TRIGGER_AUTO, c));
+        cfg.setAutoRepair(true);
+        c.setCheckMode(TableCheckResult.MODE_SAMPLE);
+        assertFalse(DataCheckServiceImpl.inlineShortCircuit(cfg, DatacheckRepair.TRIGGER_AUTO, c));
+        c.setCheckMode(TableCheckResult.MODE_FULL);
+        // inline 扫描未完成或中途失败不短路
+        c.setInlineScanDone(false);
+        assertFalse(DataCheckServiceImpl.inlineShortCircuit(cfg, DatacheckRepair.TRIGGER_AUTO, c));
+        c.setInlineScanDone(true);
+        c.setInlineRepairFailed(true);
+        assertFalse(DataCheckServiceImpl.inlineShortCircuit(cfg, DatacheckRepair.TRIGGER_AUTO, c));
+        c.setInlineRepairFailed(false);
+        // 开启删除：必须 EXTRA 扫描完成，且 inline 删除计数可支撑短路
+        cfg.setRepairDeleteExtra(true);
+        c.setRepairedUpdate(0);
+        c.setRepairedDelete(5);
+        assertFalse(DataCheckServiceImpl.inlineShortCircuit(cfg, DatacheckRepair.TRIGGER_AUTO, c));
+        c.setExtraScanDone(true);
+        assertTrue(DataCheckServiceImpl.inlineShortCircuit(cfg, DatacheckRepair.TRIGGER_AUTO, c));
+    }
+
+    @Test public void autoInlineRepairRecordsCountsWithoutRescan() {
+        prepare();
+        CheckConfig cfg = new CheckConfig();
+        cfg.setAutoRepair(true);
+        cfg.setRepairDeleteExtra(false);
+        DataCheckEngine.RunOutcome outcome = new DataCheckEngine.RunOutcome();
+        TableCheckResult candidate = new TableCheckResult();
+        candidate.setStatus(TableCheckResult.STATUS_DIFF);
+        candidate.setCheckMode(TableCheckResult.MODE_FULL);
+        candidate.setSrcTable("SOURCE");
+        candidate.setTgtTable("Dest");
+        candidate.setSrcRows(120L);
+        candidate.setSampledRows(120);
+        candidate.setRepairedInsert(2);
+        candidate.setRepairedUpdate(3);
+        candidate.setInlineScanDone(true);
+        outcome.results.add(candidate);
+        DatacheckTableResultMapper results = mock(DatacheckTableResultMapper.class);
+        ReflectionTestUtils.setField(service, "tableResultMapper", results);
+        when(repairs.insert(any())).thenAnswer(call -> {
+            DatacheckRepair rec = call.getArgument(0);
+            rec.setId(44L);
+            return 1;
+        });
+        ReflectionTestUtils.invokeMethod(service, "runAutoRepairLoop", 987L, task, cfg,
+                null, null, false, outcome, new DataCheckEngine.RunHandle());
+        org.mockito.ArgumentCaptor<DatacheckRepair> capture = org.mockito.ArgumentCaptor.forClass(DatacheckRepair.class);
+        verify(repairs).updateById(capture.capture());
+        DatacheckRepair rec = capture.getValue();
+        assertEquals(DatacheckRepair.STATUS_SUCCESS, rec.getStatus());
+        assertEquals(Long.valueOf(2), rec.getInsertRows());
+        assertEquals(Long.valueOf(3), rec.getUpdateRows());
+        assertEquals(Long.valueOf(0), rec.getDeleteRows());
+        assertEquals(Long.valueOf(120), rec.getCheckedRows());
+        // inline 短路：不回写表级差异字段、不触发复检
+        verify(results, never()).update(any(), any());
+    }
+
     @Test public void autoBatchUsesCorrectTaskAndRunAndUnregisters() {
         prepare();
         DataCheckEngine.RunOutcome outcome = new DataCheckEngine.RunOutcome();

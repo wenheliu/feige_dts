@@ -335,10 +335,9 @@ public class DataCheckServiceImpl implements DataCheckService {
             // 表级进度落库节流：srcTable -> 上次落库时间戳（每表 ≥1 秒写一次）
             final ConcurrentHashMap<String, Long> lastProgressWrite = new ConcurrentHashMap<>();
             // 校验阶段只读，所有表成功完成后才允许进入自动修复，避免后续表失败时已部分写入。
-            CheckConfig compareOnly = JSON.parseObject(JSON.toJSONString(cfg), CheckConfig.class);
-            compareOnly.setAutoRepair(false);
+            // v1.0.2：恢复边校验边修（inline），原始 cfg 直接传入引擎。
             DataCheckEngine engine = new DataCheckEngine(src, tgt, srcIsOracle,
-                    task.getSrcSchema(), task.getTgtSchema(), compareOnly, parseTableConfigs(task.getTableConfig()),
+                    task.getSrcSchema(), task.getTgtSchema(), cfg, parseTableConfigs(task.getTableConfig()),
                     handle,
                     new DataCheckEngine.CheckResultSink() {
                         @Override
@@ -551,8 +550,9 @@ public class DataCheckServiceImpl implements DataCheckService {
             finalizePendingTables(runId, "CANCELED".equals(outcome.status) ? "执行取消，未对比完成" : "执行结束，未对比完成");
             log.info("[DataCheck] run={} 完成 status={} 总表={} 一致={} 差异={} 无主键={}",
                     runId, update.getStatus(), outcome.totalTables, match, diff, noPk);
-            // 自动修复闭环：autoRepair 开启且校验正常结束时，对差异表行级修复 + 复检
-            if (cfg.isAutoRepair() && DatacheckRun.STATUS_SUCCESS.equals(update.getStatus()) && !handle.isCancelled()) {
+            // 自动修复闭环：autoRepair 开启且未取消时，对差异表行级修复 + 复检
+            // v1.0.2：放宽为“非取消即进入闭环”，让 FAILED 运行中已成功表的差异也能被兜底处理
+            if (cfg.isAutoRepair() && !handle.isCancelled()) {
                 try {
                     runAutoRepairLoop(runId, task, cfg, src, tgt, srcIsOracle, outcome, handle);
                 } catch (Exception e) {
@@ -808,6 +808,12 @@ public class DataCheckServiceImpl implements DataCheckService {
             TableCheckResult candidate = new TableCheckResult();
             candidate.setSrcTable(row.getSrcTable());
             candidate.setTgtTable(row.getTgtTable());
+            candidate.setCheckMode(row.getCheckMode());
+            candidate.setSrcRows(row.getSrcRows() == null ? 0 : row.getSrcRows());
+            candidate.setTgtRows(row.getTgtRows() == null ? 0 : row.getTgtRows());
+            candidate.setRepairedInsert(row.getRepairedInsert() == null ? 0 : row.getRepairedInsert());
+            candidate.setRepairedUpdate(row.getRepairedUpdate() == null ? 0 : row.getRepairedUpdate());
+            candidate.setRepairedDelete(row.getRepairedDelete() == null ? 0 : row.getRepairedDelete());
             candidates.add(candidate);
         }
         return candidates;
@@ -1028,6 +1034,25 @@ public class DataCheckServiceImpl implements DataCheckService {
             if (runId == null || StringUtils.isBlank(candidate.getTgtTable())) {
                 throw new IllegalArgumentException("缺少校验记录或目标表映射，已阻止修复");
             }
+            // v1.0.2：inline 短路。自动闭环候选来自本次校验内存结果，
+            // 全量 + inline 扫描完成且未失败 +（未开删除 或 EXTRA 扫描完成）→ 校验阶段已边查边修完毕，
+            // 直接用 inline 计数生成修复记录，不再 RepairEngine 重扫；原始差异字段与明细保持“发现时”状态。
+            if (inlineShortCircuit(cfg, triggerType, candidate)) {
+                rec.setStatus(DatacheckRepair.STATUS_SUCCESS);
+                rec.setTotalRows(candidate.getSrcRows());
+                rec.setCheckedRows(candidate.getSampledRows() > 0
+                        ? (long) candidate.getSampledRows() : candidate.getSrcRows());
+                rec.setInsertRows((long) candidate.getRepairedInsert());
+                rec.setUpdateRows((long) candidate.getRepairedUpdate());
+                rec.setDeleteRows((long) candidate.getRepairedDelete());
+                rec.setErrorMsg("校验阶段已边查边修，保留原始差异明细");
+                rec.setEndTime(new Date());
+                repairMapper.updateById(rec);
+                log.info("[Repair] {} 校验阶段已边查边修 补={} 改={} 删={}，跳过重扫",
+                        candidate.getSrcTable(), candidate.getRepairedInsert(),
+                        candidate.getRepairedUpdate(), candidate.getRepairedDelete());
+                return null;
+            }
             RepairEngine engine = new RepairEngine(src, tgt, srcIsOracle,
                     task.getSrcSchema(), task.getTgtSchema(), cfg,
                     () -> {
@@ -1113,6 +1138,21 @@ public class DataCheckServiceImpl implements DataCheckService {
         } catch (Exception e) {
             log.warn("[Repair] 修复进度落库失败: {}", e.getMessage());
         }
+    }
+
+    /**
+     * inline 短路判定（v1.0.2）：仅自动闭环、全量、inline 扫描完整且未失败、
+     * 未开启删除或 EXTRA 扫描完成、且 inline 实际写过数据时，才用 inline 计数生成修复记录。
+     */
+    static boolean inlineShortCircuit(CheckConfig cfg, String triggerType, TableCheckResult candidate) {
+        return DatacheckRepair.TRIGGER_AUTO.equals(triggerType)
+                && cfg != null && cfg.isAutoRepair()
+                && TableCheckResult.MODE_FULL.equals(candidate.getCheckMode())
+                && candidate.isInlineScanDone()
+                && !candidate.isInlineRepairFailed()
+                && (!cfg.isRepairDeleteExtra() || candidate.isExtraScanDone())
+                && (candidate.getRepairedInsert() + candidate.getRepairedUpdate()
+                + candidate.getRepairedDelete()) > 0;
     }
 
     /** 仅在全量复检确认该类差异已消失时回写，保留未解决项。 */
